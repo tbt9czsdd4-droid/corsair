@@ -102,11 +102,13 @@ class Wavedrom():
     """Basic class for rendering register images with wavedrom"""
 
     def draw_regs(self, imgdir, rmap):
+        if not rmap.regs:
+            return
         imgdir.mkdir(exist_ok=True)
 
         bits = config.globcfg['data_width']
         lanes = bits // 16 if bits > 16 else 1
-        for reg in rmap:
+        for reg in rmap.regs:
             reg_wd = {"reg": [],
                       "config": {"bits": bits, "lanes": lanes, "fontsize": 10}}
             bit_pos = -1
@@ -542,7 +544,7 @@ class Markdown(Generator, Jinja2, Wavedrom):
         # render
         self.render_to_file(j2_template, j2_vars, self.path)
         # draw register images
-        if self.print_images:
+        if j2_vars['print_images']:
             self.draw_regs(Path(self.path).parent / self.image_dir, self.rmap)
 
 

@@ -46,12 +46,65 @@ Created with [Corsair](https://github.com/esynr3z/corsair) v{{ corsair_ver }}.
 
 Base address: {{ "0x%08x" % config['base_address'] }}
 
+{% if rmap.has_rams %}
+| Address range    | Name                     | Type     | Size                | Description |
+| :---             | :---                     | :---     | :---                | :---        |
+{% for entry in rmap.entries %}
+{% if entry.entry_type == 'ram' %}
+{% set tmp.addr_range = "%s..%s" % (literal(entry.address, config['address_width']), literal(entry.end_address, config['address_width'])) %}
+{% set tmp.entry_type = "RAM" %}
+{% set tmp.entry_size = "%d B (%d x %db)" % (entry.size, entry.depth, entry.width) %}
+{% else %}
+{% set tmp.addr_range = "%s..%s" % (literal(entry.address, config['address_width']), literal(entry.address + entry.size - 1, config['address_width'])) %}
+{% set tmp.entry_type = "Register" %}
+{% set tmp.entry_size = "%d B" % entry.size %}
+{% endif %}
+{{ "| %-16s | %-24s | %-8s | %-19s | %s |" % (tmp.addr_range, "[%s](#%s)" % (entry.name, entry.name.lower()), tmp.entry_type, tmp.entry_size, entry.description) }}
+{% endfor %}
+{% else %}
 | Name                     | Address    | Description |
 | :---                     | :---       | :---        |
 {% for reg in rmap %}
 {{ "| %-24s | %-10s | %s" % ("[%s](#%s)" % (reg.name, reg.name.lower()), literal(reg.address, config['address_width']), reg.description) }} |
 {% endfor %}
-{% for reg in rmap %}
+{% endif %}
+{% for entry in rmap.entries %}
+{% if entry.entry_type == 'ram' %}
+
+## {{ entry.name }}
+
+{{ entry.description }}
+
+| Parameter                | Value |
+| :---                     | :---  |
+| Type                     | True dual-port RAM (`altsyncram`) |
+| Base address offset      | `{{ literal(entry.address, config['address_width']) }}` |
+| Last word address offset | `{{ literal(entry.last_word_address, config['address_width']) }}` |
+| Byte address range       | `{{ literal(entry.address, config['address_width']) }}..{{ literal(entry.end_address, config['address_width']) }}` |
+| Depth                    | {{ entry.depth }} {{ "word" if entry.depth == 1 else "words" }} |
+| Word width               | {{ entry.width }} bits ({{ entry.word_bytes }} bytes) |
+| Total size               | {{ entry.size }} bytes |
+| Software access (Port A) | `{{ entry.access }}` (32-bit word access, 4-bit byte enables `byteenable[3:0]`) |
+| Word-addressing formula  | `byte_offset(i) = {{ literal(entry.address, config['address_width']) }} + 4 * i` (`0 <= i < {{ entry.depth }}`) |
+
+**FPGA-side interface (Port B)**
+
+| Signal | Direction | Width | Description |
+| :--- | :--- | :--- | :--- |
+| `ram_{{ entry.name.lower() }}_addr` | in | {{ entry.addr_width }} (`[{{ entry.addr_width - 1 }}:0]`) | Zero-based word index (`0..{{ entry.depth - 1 }}`{% if entry.depth == 1 %}; drive `"0"`{% endif %}) |
+| `ram_{{ entry.name.lower() }}_wdata` | in | {{ entry.width }} (`[{{ entry.width - 1 }}:0]`) | Full-word write data |
+| `ram_{{ entry.name.lower() }}_rdata` | out | {{ entry.width }} (`[{{ entry.width - 1 }}:0]`) | Continuous synchronous read data (1-cycle latency) |
+| `ram_{{ entry.name.lower() }}_we` | in | 1 | Active-high synchronous write enable |
+
+**Timing, reset, and concurrent access**
+
+- **Latency**: Both Port A (Avalon-MM software side) and Port B (FPGA fabric side) operate synchronously on the rising edge of `clk` with 1-cycle read latency (`outdata_reg_a/b = "UNREGISTERED"`). Port B has no read enable and performs continuous synchronous reads (data for `addr` sampled at cycle `T` is valid on `rdata` at cycle `T+1`). Port A writes have 0 wait states when idle and support 4-bit `byteenable`.
+- **Reset & initialization**: Memory initializes to `0` on FPGA configuration (`power_up_uninitialized = "FALSE"`). Runtime `rst` clears the Avalon-MM controller (`readdatavalid = '0'`) and blocks Port A writes while preserving RAM contents and without gating Port B.
+- **Concurrent access**: Simultaneous Port A and Port B accesses to different addresses complete normally. Simultaneous reads of the same address return identical data 1 cycle later. Same-port read-during-write mode is `NEW_DATA_NO_NBE_READ`; mixed-port same-address read-during-write is `DONT_CARE`. Simultaneous writes to the same address from both ports are undefined (no hardware arbitration; caller responsibility).
+
+Back to [Register map](#register-map-summary).
+{% else %}
+{% set reg = entry %}
 
 ## {{ reg.name }}
 
@@ -91,4 +144,5 @@ Enumerated values for {{ reg.name }}.{{ bf.name }}.
     {% endfor %}
 
 Back to [Register map](#register-map-summary).
+{% endif %}
 {% endfor %}
