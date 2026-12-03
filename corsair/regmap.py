@@ -490,16 +490,37 @@ class RegisterMap():
 
     def _fill_from_file_data(self, data):
         """Fill register map with data from file."""
+        if not isinstance(data, list):
+            raise ValueError("Expected 'regmap' to be a list of entries, got '%s'!" % type(data).__name__)
         self._regs = []
         self._rams = []
-        for data_reg in data:
-            data_reg_filtered = {k: v for k, v in data_reg.items() if k != 'bitfields'}
-            reg = Register(**data_reg_filtered)
-            for data_bf in data_reg['bitfields']:
-                data_bf_filtered = {k: v for k, v in data_bf.items() if k != 'enums'}
-                bf = BitField(**data_bf_filtered)
-                if 'enums' in data_bf.keys():
-                    for data_enum in data_bf['enums']:
-                        bf.add_enums(EnumValue(**data_enum))
-                reg.add_bitfields(bf)
-            self.add_registers(reg)
+        for data_entry in data:
+            if not isinstance(data_entry, dict):
+                raise ValueError("Each regmap entry must be a mapping, got '%s'!" % type(data_entry).__name__)
+            entry_type = data_entry.get('type', 'register')
+            if not isinstance(entry_type, str) or entry_type not in ('register', 'ram'):
+                raise ValueError("Invalid entry type '%s' for entry '%s'! Allowed types: 'register', 'ram'." %
+                                 (entry_type, data_entry.get('name', '<unnamed>')))
+            if entry_type == 'ram':
+                if 'bitfields' in data_entry:
+                    raise ValueError("'bitfields' is not allowed on RAM entry '%s'!" %
+                                     data_entry.get('name', '<unnamed>'))
+                if 'name' not in data_entry or data_entry['name'] is None or data_entry['name'] == '':
+                    raise ValueError("Missing required 'name' attribute for RAM entry!")
+                if 'depth' not in data_entry or data_entry['depth'] is None:
+                    raise ValueError("Missing required 'depth' attribute for RAM entry '%s'!" %
+                                     data_entry['name'])
+                data_ram_filtered = {k: v for k, v in data_entry.items() if k != 'type'}
+                ram = Ram(**data_ram_filtered)
+                self.add_rams(ram)
+            else:
+                data_reg_filtered = {k: v for k, v in data_entry.items() if k not in ('bitfields', 'type')}
+                reg = Register(**data_reg_filtered)
+                for data_bf in data_entry['bitfields']:
+                    data_bf_filtered = {k: v for k, v in data_bf.items() if k != 'enums'}
+                    bf = BitField(**data_bf_filtered)
+                    if 'enums' in data_bf.keys():
+                        for data_enum in data_bf['enums']:
+                            bf.add_enums(EnumValue(**data_enum))
+                    reg.add_bitfields(bf)
+                self.add_registers(reg)

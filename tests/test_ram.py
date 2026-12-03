@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""Unit tests for the RAM data model, unified RegisterMap validation, and Generator guards."""
+"""Unit tests for the RAM data model, unified RegisterMap validation, YAML/JSON I/O, and Generator guards."""
 
 import copy
+import json
 import pytest
+import yaml
 import corsair
-from corsair import BitField, Ram, Register, RegisterMap, config, generators
+from corsair import BitField, Ram, Register, RegisterMap, config, generators, utils
 
 
 @pytest.fixture(autouse=True)
@@ -640,3 +642,534 @@ class TestGeneratorRamSupport:
         rmap = self._make_mixed_rmap()
         gen = gen_cls(rmap, path=str(tmp_path / 'out.tmp'))
         gen.validate()
+
+
+# ---------------------------------------------------------------------------
+# YAML & JSON Parsing, Serialization, and Round-Trip Tests (Phase 3)
+# ---------------------------------------------------------------------------
+
+def _write_format_file(path, payload, fmt):
+    if fmt == 'yaml':
+        with open(path, 'w') as f:
+            yaml.safe_dump(payload, f, sort_keys=False)
+    else:
+        with open(path, 'w') as f:
+            json.dump(payload, f, indent=4)
+
+
+def _dump_rmap(rmap, path, fmt):
+    if fmt == 'yaml':
+        generators.Yaml(rmap, str(path)).generate()
+    else:
+        generators.Json(rmap, str(path)).generate()
+
+
+class TestYamlJsonRoundTrip:
+    """YAML and JSON serialization and round-trip tests for register-only, RAM-only, and mixed maps."""
+
+    @pytest.mark.parametrize('fmt', ['yaml', 'json'])
+    def test_register_only_round_trip_and_unchanged_output(self, fmt, tmp_path):
+        rmap = utils.create_template()
+        rmap[0].etc['the_answer'] = 42
+
+        out1 = tmp_path / ('reg_only_1.' + fmt)
+        out2 = tmp_path / ('reg_only_2.' + fmt)
+
+        _dump_rmap(rmap, out1, fmt)
+
+        # Verify serialized register-only schema is unchanged (no 'type' key added)
+        raw_text_1 = out1.read_text()
+        parsed_raw = yaml.safe_load(raw_text_1) if fmt == 'yaml' else json.loads(raw_text_1)
+        assert list(parsed_raw.keys()) == ['regmap']
+        assert len(parsed_raw['regmap']) == len(rmap)
+        for entry in parsed_raw['regmap']:
+            assert 'type' not in entry
+            assert 'bitfields' in entry
+
+        # Round-trip: File1 -> rmap1 -> File2 -> rmap2
+        rmap1 = RegisterMap()
+        rmap1.read_file(str(out1))
+        assert rmap1 == rmap
+        assert rmap1.has_rams is False
+        assert rmap1[0].etc['the_answer'] == 42
+
+        _dump_rmap(rmap1, out2, fmt)
+        assert out2.read_text() == raw_text_1
+
+        rmap2 = RegisterMap()
+        rmap2.read_file(str(out2))
+        assert rmap1 == rmap2
+
+    @pytest.mark.parametrize('fmt', ['yaml', 'json'])
+    def test_ram_only_round_trip(self, fmt, tmp_path):
+        src_data = {
+            'regmap': [
+                {
+                    'name': 'SMALL_RAM',
+                    'type': 'ram',
+                    'address': 0x0000,
+                    'depth': 1,
+                    'width': 32,
+                },
+                {
+                    'name': 'NONPOW2_RAM',
+                    'type': 'ram',
+                    'description': 'Non-power-of-two buffer',
+                    'address': '0x0100',
+                    'depth': '300',
+                    'width': '32',
+                    'custom_meta': 'keep_me',
+                },
+                {
+                    'name': 'MAIN_RAM',
+                    'type': 'ram',
+                    'description': 'Main sample RAM',
+                    'address': 0x1000,
+                    'depth': 1024,
+                },
+            ]
+        }
+        in_file = tmp_path / ('ram_only_in.' + fmt)
+        out_file = tmp_path / ('ram_only_out.' + fmt)
+        _write_format_file(in_file, src_data, fmt)
+
+        rmap1 = RegisterMap()
+        rmap1.read_file(str(in_file))
+        rmap1.validate()
+
+        assert rmap1.has_rams is True
+        assert len(rmap1) == 0
+        assert rmap1.regs == []
+        assert rmap1.ram_names == ['SMALL_RAM', 'NONPOW2_RAM', 'MAIN_RAM']
+        assert rmap1['SMALL_RAM'].description == ''
+        assert rmap1['SMALL_RAM'].etc == {}
+        assert rmap1['NONPOW2_RAM'].address == 0x0100
+        assert rmap1['NONPOW2_RAM'].depth == 300
+        assert rmap1['NONPOW2_RAM'].etc == {'custom_meta': 'keep_me'}
+        assert 'width' not in rmap1['NONPOW2_RAM'].etc
+        assert 'type' not in rmap1['NONPOW2_RAM'].etc
+
+        _dump_rmap(rmap1, out_file, fmt)
+        parsed = yaml.safe_load(out_file.read_text()) if fmt == 'yaml' else json.loads(out_file.read_text())
+        assert [e['name'] for e in parsed['regmap']] == ['SMALL_RAM', 'NONPOW2_RAM', 'MAIN_RAM']
+        assert all(e['type'] == 'ram' for e in parsed['regmap'])
+        assert parsed['regmap'][1]['custom_meta'] == 'keep_me'
+
+        rmap2 = RegisterMap()
+        rmap2.read_file(str(out_file))
+        rmap2.validate()
+        assert rmap1 == rmap2
+
+    @pytest.mark.parametrize('fmt', ['yaml', 'json'])
+    def test_interleaved_multi_ram_round_trip(self, fmt, tmp_path):
+        # Schema from PLAN.md Section 5.1
+        src_yaml = """\
+regmap:
+  - name: CTRL
+    description: Control register
+    address: 0x0000
+    bitfields:
+      - name: ENABLE
+        description: Enable processing
+        reset: 0
+        width: 1
+        lsb: 0
+        access: rw
+        hardware: o
+      - name: MODE
+        description: Operating mode
+        reset: 0
+        width: 2
+        lsb: 1
+        access: rw
+        hardware: o
+        enums:
+          - name: IDLE
+            value: 0
+            description: Idle mode
+          - name: RUN
+            value: 1
+            description: Active mode
+
+  - name: SAMPLE_RAM
+    type: ram
+    description: Shared sample memory
+    address: 0x1000
+    depth: 1024
+
+  - name: STATUS
+    description: Status register
+    address: 0x2000
+    bitfields:
+      - name: READY
+        description: Processing ready
+        reset: 0
+        width: 1
+        lsb: 0
+        access: ro
+        hardware: i
+
+  - name: CONFIG_RAM
+    type: ram
+    description: Shared configuration memory
+    address: 0x3000
+    depth: 256
+"""
+        src_data = yaml.safe_load(src_yaml)
+        in_file = tmp_path / ('mixed_in.' + fmt)
+        out1_file = tmp_path / ('mixed_out1.' + fmt)
+        out2_file = tmp_path / ('mixed_out2.' + fmt)
+        _write_format_file(in_file, src_data, fmt)
+
+        rmap1 = RegisterMap()
+        rmap1.read_file(str(in_file))
+        rmap1.validate()
+
+        assert rmap1.entry_names == ['CTRL', 'SAMPLE_RAM', 'STATUS', 'CONFIG_RAM']
+        assert rmap1.reg_names == ['CTRL', 'STATUS']
+        assert rmap1.ram_names == ['SAMPLE_RAM', 'CONFIG_RAM']
+
+        _dump_rmap(rmap1, out1_file, fmt)
+        parsed = yaml.safe_load(out1_file.read_text()) if fmt == 'yaml' else json.loads(out1_file.read_text())
+        assert [e['name'] for e in parsed['regmap']] == ['CTRL', 'SAMPLE_RAM', 'STATUS', 'CONFIG_RAM']
+        assert 'type' not in parsed['regmap'][0]
+        assert parsed['regmap'][1]['type'] == 'ram'
+        assert 'type' not in parsed['regmap'][2]
+        assert parsed['regmap'][3]['type'] == 'ram'
+
+        rmap2 = RegisterMap()
+        rmap2.read_file(str(out1_file))
+        rmap2.validate()
+        assert rmap1 == rmap2
+
+        _dump_rmap(rmap2, out2_file, fmt)
+        assert out2_file.read_text() == out1_file.read_text()
+
+    def test_cross_format_yaml_json_round_trip(self, tmp_path):
+        rmap = RegisterMap()
+        rmap.add_registers([
+            Register('CTRL', 'Control', 0x0).add_bitfields(
+                BitField('EN', 'Enable', lsb=0, width=1, access='rw', hardware='o')),
+            Register('STATUS', 'Status', 0x2000).add_bitfields(
+                BitField('DONE', 'Done', lsb=0, width=1, access='ro', hardware='i')),
+        ])
+        rmap.add_rams([
+            Ram('BUF_A', 'Buffer A', 0x1000, 300),
+            Ram('BUF_B', 'Buffer B', 0x3000, 1),
+        ])
+
+        yaml_path = tmp_path / 'map.yaml'
+        json_path = tmp_path / 'map.json'
+        yaml_path_2 = tmp_path / 'map2.yaml'
+
+        generators.Yaml(rmap, str(yaml_path)).generate()
+        rmap_from_yaml = RegisterMap()
+        rmap_from_yaml.read_yaml(str(yaml_path))
+        assert rmap_from_yaml == rmap
+
+        generators.Json(rmap_from_yaml, str(json_path)).generate()
+        rmap_from_json = RegisterMap()
+        rmap_from_json.read_json(str(json_path))
+        assert rmap_from_json == rmap
+
+        generators.Yaml(rmap_from_json, str(yaml_path_2)).generate()
+        assert yaml_path_2.read_text() == yaml_path.read_text()
+
+    @pytest.mark.parametrize('fmt', ['yaml', 'json'])
+    def test_out_of_order_input_sorted_and_explicit_register_type_stripped(self, fmt, tmp_path):
+        src_data = {
+            'regmap': [
+                {
+                    'name': 'CONFIG_RAM',
+                    'type': 'ram',
+                    'description': 'Config',
+                    'address': 0x3000,
+                    'depth': 64,
+                },
+                {
+                    'name': 'STATUS',
+                    'type': 'register',
+                    'description': 'Status',
+                    'address': 0x2000,
+                    'bitfields': [
+                        {'name': 'RDY', 'description': 'Ready', 'lsb': 0, 'width': 1, 'access': 'ro', 'hardware': 'i'}
+                    ],
+                },
+                {
+                    'name': 'SAMPLE_RAM',
+                    'type': 'ram',
+                    'description': 'Samples',
+                    'address': 0x1000,
+                    'depth': 128,
+                },
+                {
+                    'name': 'CTRL',
+                    'type': 'register',
+                    'description': 'Control',
+                    'address': 0x0000,
+                    'bitfields': [
+                        {'name': 'EN', 'description': 'Enable', 'lsb': 0, 'width': 1, 'access': 'rw', 'hardware': 'o'}
+                    ],
+                },
+            ]
+        }
+        in_file = tmp_path / ('unordered.' + fmt)
+        out_file = tmp_path / ('ordered.' + fmt)
+        _write_format_file(in_file, src_data, fmt)
+
+        rmap1 = RegisterMap()
+        rmap1.read_file(str(in_file))
+        assert rmap1.entry_names == ['CTRL', 'SAMPLE_RAM', 'STATUS', 'CONFIG_RAM']
+        assert 'type' not in rmap1['CTRL'].etc
+        assert 'type' not in rmap1['STATUS'].etc
+
+        _dump_rmap(rmap1, out_file, fmt)
+        parsed = yaml.safe_load(out_file.read_text()) if fmt == 'yaml' else json.loads(out_file.read_text())
+        assert [e['name'] for e in parsed['regmap']] == ['CTRL', 'SAMPLE_RAM', 'STATUS', 'CONFIG_RAM']
+        assert 'type' not in parsed['regmap'][0]
+        assert 'type' not in parsed['regmap'][2]
+
+        rmap2 = RegisterMap()
+        rmap2.read_file(str(out_file))
+        assert rmap1 == rmap2
+
+    @pytest.mark.parametrize('fmt', ['yaml', 'json'])
+    def test_auto_increment_addresses_in_file(self, fmt, tmp_path):
+        cfg = config.default_globcfg()
+        cfg['address_increment'] = 'data_width'
+        cfg['address_alignment'] = 'data_width'
+        config.set_globcfg(cfg)
+
+        src_data = {
+            'regmap': [
+                {
+                    'name': 'CTRL',
+                    'description': 'Control',
+                    'address': 0x0,
+                    'bitfields': [
+                        {'name': 'EN', 'description': 'Enable', 'lsb': 0, 'width': 1, 'access': 'rw', 'hardware': 'o'}
+                    ],
+                },
+                {
+                    'name': 'RAM_A',
+                    'type': 'ram',
+                    'description': 'Auto-placed RAM A',
+                    'depth': 300,
+                },
+                {
+                    'name': 'STATUS',
+                    'description': 'Auto-placed status',
+                    'bitfields': [
+                        {'name': 'RDY', 'description': 'Ready', 'lsb': 0, 'width': 1, 'access': 'ro', 'hardware': 'i'}
+                    ],
+                },
+                {
+                    'name': 'RAM_B',
+                    'type': 'ram',
+                    'description': 'Auto-placed RAM B',
+                    'depth': 1,
+                },
+            ]
+        }
+        in_file = tmp_path / ('auto_in.' + fmt)
+        out_file = tmp_path / ('auto_out.' + fmt)
+        _write_format_file(in_file, src_data, fmt)
+
+        rmap1 = RegisterMap()
+        rmap1.read_file(str(in_file))
+        assert rmap1['CTRL'].address == 0x0
+        assert rmap1['RAM_A'].address == 0x4
+        assert rmap1['STATUS'].address == 0x4b4
+        assert rmap1['RAM_B'].address == 0x4b8
+
+        _dump_rmap(rmap1, out_file, fmt)
+        rmap2 = RegisterMap()
+        rmap2.read_file(str(out_file))
+        assert rmap1 == rmap2
+
+    def test_read_file_clears_previous_rams_and_handles_empty_regmap(self, tmp_path):
+        rmap = RegisterMap()
+        rmap.add_rams(Ram('OLD_RAM', 'Old', 0x1000, 16))
+        assert rmap.has_rams is True
+
+        empty_yaml = tmp_path / 'empty.yaml'
+        _write_format_file(empty_yaml, {'regmap': []}, 'yaml')
+        rmap.read_file(str(empty_yaml))
+        assert rmap.has_rams is False
+        assert rmap.regs == []
+        assert rmap.rams == []
+
+
+class TestYamlJsonInvalidSchemas:
+    """Negative schema validation tests for YAML and JSON inputs."""
+
+    @pytest.mark.parametrize('fmt', ['yaml', 'json'])
+    @pytest.mark.parametrize('bad_type', ['fifo', 'rom', 'RAM', 'Register', '', None, 123, True, ['ram']])
+    def test_invalid_entry_type_raises_value_error(self, fmt, bad_type, tmp_path):
+        payload = {
+            'regmap': [
+                {'name': 'BAD_ENTRY', 'type': bad_type, 'address': 0x0, 'depth': 16},
+            ]
+        }
+        f = tmp_path / ('bad_type.' + fmt)
+        _write_format_file(f, payload, fmt)
+
+        rmap = RegisterMap()
+        with pytest.raises(ValueError, match="Invalid entry type"):
+            rmap.read_file(str(f))
+
+    @pytest.mark.parametrize('fmt', ['yaml', 'json'])
+    @pytest.mark.parametrize('bitfields_val', [
+        [],
+        None,
+        [{'name': 'F0', 'description': 'Field', 'lsb': 0, 'width': 1, 'access': 'rw', 'hardware': 'o'}],
+    ])
+    def test_ram_forbidden_bitfields_raises_value_error(self, fmt, bitfields_val, tmp_path):
+        payload = {
+            'regmap': [
+                {
+                    'name': 'BAD_RAM',
+                    'type': 'ram',
+                    'description': 'Has bitfields',
+                    'address': 0x1000,
+                    'depth': 64,
+                    'bitfields': bitfields_val,
+                },
+            ]
+        }
+        f = tmp_path / ('bad_bf.' + fmt)
+        _write_format_file(f, payload, fmt)
+
+        rmap = RegisterMap()
+        with pytest.raises(ValueError, match="bitfields"):
+            rmap.read_file(str(f))
+
+    @pytest.mark.parametrize('fmt', ['yaml', 'json'])
+    @pytest.mark.parametrize('entry', [
+        {'name': 'NO_DEPTH', 'type': 'ram', 'address': 0x1000},
+        {'name': 'NULL_DEPTH', 'type': 'ram', 'address': 0x1000, 'depth': None},
+    ])
+    def test_ram_missing_depth_raises_value_error(self, fmt, entry, tmp_path):
+        f = tmp_path / ('missing_depth.' + fmt)
+        _write_format_file(f, {'regmap': [entry]}, fmt)
+
+        rmap = RegisterMap()
+        with pytest.raises(ValueError, match="depth"):
+            rmap.read_file(str(f))
+
+    @pytest.mark.parametrize('fmt', ['yaml', 'json'])
+    @pytest.mark.parametrize('bad_depth', [0, -1, -64, True, False, '0', '-4', 'abc', 1.5])
+    def test_ram_invalid_depth_raises_value_error(self, fmt, bad_depth, tmp_path):
+        payload = {
+            'regmap': [
+                {'name': 'BAD_DEPTH_RAM', 'type': 'ram', 'address': 0x1000, 'depth': bad_depth},
+            ]
+        }
+        f = tmp_path / ('bad_depth.' + fmt)
+        _write_format_file(f, payload, fmt)
+
+        rmap = RegisterMap()
+        with pytest.raises(ValueError):
+            rmap.read_file(str(f))
+
+    @pytest.mark.parametrize('fmt', ['yaml', 'json'])
+    @pytest.mark.parametrize('bad_width', [8, 16, 64, 0, True, False, None, '16', 'abc', 32.5])
+    def test_ram_conflicting_width_raises_value_error(self, fmt, bad_width, tmp_path):
+        payload = {
+            'regmap': [
+                {
+                    'name': 'BAD_WIDTH_RAM',
+                    'type': 'ram',
+                    'address': 0x1000,
+                    'depth': 64,
+                    'width': bad_width,
+                },
+            ]
+        }
+        f = tmp_path / ('bad_width.' + fmt)
+        _write_format_file(f, payload, fmt)
+
+        rmap = RegisterMap()
+        with pytest.raises(ValueError):
+            rmap.read_file(str(f))
+
+    @pytest.mark.parametrize('fmt', ['yaml', 'json'])
+    @pytest.mark.parametrize('entry', [
+        {'type': 'ram', 'address': 0x1000, 'depth': 64},
+        {'name': None, 'type': 'ram', 'address': 0x1000, 'depth': 64},
+        {'name': '', 'type': 'ram', 'address': 0x1000, 'depth': 64},
+        {'name': 123, 'type': 'ram', 'address': 0x1000, 'depth': 64},
+    ])
+    def test_ram_missing_or_invalid_name_raises_value_error(self, fmt, entry, tmp_path):
+        f = tmp_path / ('bad_name.' + fmt)
+        _write_format_file(f, {'regmap': [entry]}, fmt)
+
+        rmap = RegisterMap()
+        with pytest.raises(ValueError, match="name"):
+            rmap.read_file(str(f))
+
+    @pytest.mark.parametrize('fmt', ['yaml', 'json'])
+    @pytest.mark.parametrize('bad_payload', [
+        {'regmap': None},
+        {'regmap': {}},
+        {'regmap': ['not_a_mapping']},
+    ])
+    def test_malformed_regmap_container_raises_value_error(self, fmt, bad_payload, tmp_path):
+        f = tmp_path / ('malformed.' + fmt)
+        _write_format_file(f, bad_payload, fmt)
+
+        rmap = RegisterMap()
+        with pytest.raises(ValueError):
+            rmap.read_file(str(f))
+
+    @pytest.mark.parametrize('fmt', ['yaml', 'json'])
+    def test_unaligned_overlapping_and_duplicate_entries_in_file(self, fmt, tmp_path):
+        # Unaligned RAM address
+        f_align = tmp_path / ('unaligned.' + fmt)
+        _write_format_file(f_align, {
+            'regmap': [{'name': 'MEM', 'type': 'ram', 'address': 0x2, 'depth': 16}]
+        }, fmt)
+        with pytest.raises(AssertionError):
+            RegisterMap().read_file(str(f_align))
+
+        # Overlapping Register and RAM
+        f_ovl = tmp_path / ('overlap.' + fmt)
+        _write_format_file(f_ovl, {
+            'regmap': [
+                {'name': 'MEM', 'type': 'ram', 'address': 0x1000, 'depth': 16},
+                {
+                    'name': 'CTRL',
+                    'address': 0x1010,
+                    'bitfields': [{'name': 'EN', 'lsb': 0, 'width': 1, 'access': 'rw', 'hardware': 'o'}],
+                },
+            ]
+        }, fmt)
+        with pytest.raises(AssertionError):
+            RegisterMap().read_file(str(f_ovl))
+
+        # Case-insensitive duplicate name between Register and RAM
+        f_dup = tmp_path / ('dup.' + fmt)
+        _write_format_file(f_dup, {
+            'regmap': [
+                {
+                    'name': 'SHARED',
+                    'address': 0x0,
+                    'bitfields': [{'name': 'EN', 'lsb': 0, 'width': 1, 'access': 'rw', 'hardware': 'o'}],
+                },
+                {'name': 'shared', 'type': 'ram', 'address': 0x1000, 'depth': 16},
+            ]
+        }, fmt)
+        with pytest.raises(AssertionError):
+            RegisterMap().read_file(str(f_dup))
+
+        # Invalid VHDL keyword name caught on validate() / serialize()
+        f_kw = tmp_path / ('vhdl_kw.' + fmt)
+        _write_format_file(f_kw, {
+            'regmap': [{'name': 'SIGNAL', 'type': 'ram', 'address': 0x1000, 'depth': 16}]
+        }, fmt)
+        rmap_kw = RegisterMap()
+        rmap_kw.read_file(str(f_kw))
+        with pytest.raises(AssertionError):
+            rmap_kw.validate()
+        with pytest.raises(AssertionError):
+            _dump_rmap(rmap_kw, tmp_path / ('out.' + fmt), fmt)
