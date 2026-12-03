@@ -1,0 +1,28 @@
+[project]
+name = "corsair"
+version = "1.0.4"
+description = "Control and Status Register map generator for FPGA/ASIC projects"
+requires-python = ">=3.10,<3.15"
+dependencies = [
+    "pyyaml>=5.1",
+    "jinja2",
+    "wavedrom",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "cocotb",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+norecursedirs = [".git", ".venv", ".cache", "build", "dist", "docs"]
+markers = [
+    "hdl: HDL simulation tests using GHDL and cocotb",
+    "altera: tests requiring compiled Quartus altera_mf simulation library",
+    "quartus: Quartus Prime Lite synthesis, fitting, and timing tests",
+]
