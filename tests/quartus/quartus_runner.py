@@ -91,7 +91,7 @@ def extract_vhdl_entity_ports(
     """Extract top-level port names from ``entity_name`` in ``vhdl_files``."""
     excluded = {name.lower() for name in exclude}
     entity_re = re.compile(
-        rf"\bentity\s+{re.escape(entity_name)}\s+is\b(.*?)\bend\s+(?:entity\s+)?(?:{re.escape(entity_name)}\s*)?;",
+        rf"\bentity\s+{re.escape(entity_name)}\s+is\b(.*?)\bend(?:\s+entity)?(?:\s+{re.escape(entity_name)})?\s*;",
         re.IGNORECASE | re.DOTALL,
     )
     for vhdl_path in vhdl_files:
