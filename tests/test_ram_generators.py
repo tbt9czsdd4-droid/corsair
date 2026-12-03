@@ -5,9 +5,11 @@
 
 import importlib.util
 import re
+import subprocess
 from pathlib import Path
 import pytest
 from corsair import BitField, EnumValue, Ram, Register, RegisterMap, config, generators, utils
+from scripts.compile_altera_libs import ensure_altera_mf, find_ghdl
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -801,3 +803,323 @@ class TestPythonRam:
         assert dut.scratch_ram[0] == 0xfeedface
         assert dut.data_ram[299] == 0x01020304
         assert bus.mem == {0x00000000: 0xfeedface, 0x000004b0: 0x01020304}
+
+
+# ---------------------------------------------------------------------------
+# Phase 6: VHDL RAM wrapper, Avalon-MM controller & GHDL analysis
+# ---------------------------------------------------------------------------
+
+def _make_reg_only_rmap():
+    """Build a register-only map with RW, RO, ROC, and FIFO (hardware='q') bitfields."""
+    rmap = RegisterMap()
+    r_ctrl = Register('CTRL', 'Control register', 0x0000)
+    r_ctrl.add_bitfields([
+        BitField('ENABLE', 'Enable', reset=0, width=1, lsb=0, access='rw', hardware='o'),
+        BitField('MODE', 'Mode', reset=1, width=2, lsb=4, access='rw', hardware='o'),
+    ])
+    r_irq = Register('IRQ', 'Interrupt flags', 0x0004)
+    r_irq.add_bitfields(
+        BitField('DONE', 'Done flag', reset=0, width=1, lsb=0, access='roc', hardware='s')
+    )
+    r_fifo = Register('FIFO', 'FIFO port', 0x0008)
+    r_fifo.add_bitfields(
+        BitField('DATA', 'FIFO data', reset=0, width=8, lsb=0, access='rw', hardware='q')
+    )
+    rmap.add_registers([r_ctrl, r_irq, r_fifo])
+    return rmap
+
+
+def _make_ram_only_rmap():
+    """Build a RAM-only register map with depth=1 and non-power-of-two depth=300."""
+    rmap = RegisterMap()
+    rmap.add_rams([
+        Ram('TINY_RAM', 'Single-word scratchpad', 0x0000, 1),
+        Ram('ODD_RAM', 'Non-power-of-two buffer', 0x0004, 300),
+    ])
+    return rmap
+
+
+def _make_mixed_interleaved_vhdl_rmap():
+    """Build an interleaved CSR (RW + ROC + FIFO) and multi-RAM map."""
+    rmap = RegisterMap()
+    r_ctrl = Register('CTRL', 'Control register', 0x0000)
+    r_ctrl.add_bitfields([
+        BitField('ENABLE', 'Enable processing', reset=0, width=1, lsb=0, access='rw', hardware='o'),
+        BitField('MODE', 'Operating mode', reset=0, width=2, lsb=4, access='rw', hardware='o'),
+    ])
+    r_fifo = Register('FIFO', 'Queue register', 0x0004)
+    r_fifo.add_bitfields(
+        BitField('DATA', 'Queue word', reset=0, width=16, lsb=0, access='rw', hardware='q')
+    )
+    r_status = Register('STATUS', 'Status register', 0x2000)
+    r_status.add_bitfields([
+        BitField('READY', 'Processing ready', reset=1, width=1, lsb=0, access='ro', hardware='i'),
+        BitField('ERR', 'Clear-on-read error', reset=0, width=1, lsb=1, access='roc', hardware='s'),
+    ])
+    rmap.add_registers([r_ctrl, r_fifo, r_status])
+    rmap.add_rams([
+        Ram('SAMPLE_RAM', 'Shared sample memory', 0x1000, 1024),
+        Ram('CONFIG_RAM', 'Shared configuration memory', 0x3000, 256),
+    ])
+    return rmap
+
+
+def _make_adjacent_unaligned_rmap():
+    """Build adjacent CSRs and non-size-aligned base RAMs (depth 300 and depth 1)."""
+    rmap = RegisterMap()
+    r_ctrl = Register('CTRL', 'Leading control CSR', 0x0000)
+    r_ctrl.add_bitfields(
+        BitField('EN', 'Enable', reset=0, width=1, lsb=0, access='rw', hardware='o')
+    )
+    r_status = Register('STATUS', 'Trailing status CSR', 0x04b8)
+    r_status.add_bitfields(
+        BitField('OK', 'OK flag', reset=1, width=1, lsb=0, access='ro', hardware='i')
+    )
+    rmap.add_registers([r_ctrl, r_status])
+    rmap.add_rams([
+        Ram('ODD_RAM', '300-word unaligned-base RAM', 0x0004, 300),
+        Ram('TINY_RAM', '1-word adjacent RAM', 0x04b4, 1),
+    ])
+    return rmap
+
+
+def _ghdl_analyze_and_elaborate(vhd_path, entity_name, work_dir, std='08', altera_lib_dir=None):
+    """Run GHDL analysis (-a) and elaboration (-e) for the given VHDL file and entity."""
+    ghdl_bin = find_ghdl()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    base_flags = [f'--std={std}']
+    if altera_lib_dir is not None:
+        base_flags += [
+            '--ieee=synopsys',
+            '-fexplicit',
+            '-frelaxed',
+            '-Wno-hide',
+            f'-P{altera_lib_dir}',
+        ]
+    analyze_cmd = [ghdl_bin, '-a', *base_flags, f'--workdir={work_dir}', str(vhd_path)]
+    proc_a = subprocess.run(analyze_cmd, capture_output=True, text=True)
+    assert proc_a.returncode == 0, (
+        f"ghdl -a (--std={std}) failed on {vhd_path.name}:\n"
+        f"CMD: {' '.join(analyze_cmd)}\nSTDOUT:\n{proc_a.stdout}\nSTDERR:\n{proc_a.stderr}"
+    )
+    elab_cmd = [ghdl_bin, '-e', *base_flags, f'--workdir={work_dir}', entity_name]
+    proc_e = subprocess.run(elab_cmd, capture_output=True, text=True, cwd=str(work_dir))
+    assert proc_e.returncode == 0, (
+        f"ghdl -e (--std={std}) failed on {entity_name}:\n"
+        f"CMD: {' '.join(elab_cmd)}\nSTDOUT:\n{proc_e.stdout}\nSTDERR:\n{proc_e.stderr}"
+    )
+
+
+class TestVhdlRam:
+    """Pure-Python generation & validation tests for generators.Vhdl with RAM support."""
+
+    @pytest.mark.parametrize('interface', ['axil', 'apb', 'lb'])
+    def test_register_only_non_amm_omits_altera_and_device_family(self, tmp_path, interface):
+        """Register-only VHDL for axil/apb/lb omits altera_mf, DEVICE_FAMILY, and RAM controller."""
+        cfg, _ = config.read_csrconfig(str(REPO_ROOT / 'examples' / 'regmap_yaml' / 'csrconfig'))
+        config.set_globcfg(cfg)
+
+        rmap = RegisterMap()
+        rmap.read_file(str(REPO_ROOT / 'examples' / 'regmap_yaml' / 'regs.yaml'))
+
+        out_vhd = tmp_path / f'regs_{interface}.vhd'
+        generators.Vhdl(rmap, str(out_vhd), interface=interface).generate()
+
+        text = out_vhd.read_text()
+        assert 'altera_mf' not in text
+        assert 'DEVICE_FAMILY' not in text
+        assert '_tdp_ram' not in text
+        assert 'rd_busy_ff' not in text
+        assert f'entity regs_{interface} is' in text
+        assert 'STRB_W : integer := 4\n);' in text
+        assert 'csr_data_ren_ff <= csr_data_ren;' in text
+
+    def test_register_only_amm_omits_altera_and_fixes_ren_int_reset(self, tmp_path):
+        """Register-only AMM VHDL and standalone amm2lb bridge reset ren_int to '0' with no altera_mf."""
+        rmap = _make_reg_only_rmap()
+        out_vhd = tmp_path / 'reg_only_amm.vhd'
+        generators.Vhdl(rmap, str(out_vhd), interface='amm').generate()
+        text = out_vhd.read_text()
+
+        assert 'altera_mf' not in text
+        assert 'DEVICE_FAMILY' not in text
+        assert '_tdp_ram' not in text
+        assert "ren_int <= '0';" in text
+        assert "if (rst = '1') then\n    ren_int <= '0';" in text
+
+        bridge_vhd = tmp_path / 'amm2lb.vhd'
+        generators.LbBridgeVhdl(path=str(bridge_vhd), bridge_type='amm').generate()
+        bridge_text = bridge_vhd.read_text()
+        assert "if (rst = '1') then\n    ren_int <= '0';" in bridge_text
+
+    @pytest.mark.parametrize('bad_iface', ['axil', 'apb', 'lb'])
+    def test_validate_rejects_non_amm_interface_when_has_rams(self, bad_iface, tmp_path):
+        """Vhdl raises ValueError for axil/apb/lb when rmap.has_rams is True."""
+        rmap = _make_mixed_interleaved_vhdl_rmap()
+        gen = generators.Vhdl(rmap, str(tmp_path / 'bad_iface.vhd'), interface=bad_iface)
+        with pytest.raises(ValueError, match=r"interface.*amm"):
+            gen.validate()
+        with pytest.raises(ValueError, match=r"interface.*amm"):
+            gen.generate()
+
+    @pytest.mark.parametrize('bad_width', [8, 16, 64])
+    def test_validate_rejects_non_32_data_width_when_has_rams(self, bad_width, tmp_path):
+        """Vhdl raises ValueError for data_width != 32 when rmap.has_rams is True."""
+        rmap = _make_mixed_interleaved_vhdl_rmap()
+        cfg = config.default_globcfg()
+        cfg['data_width'] = bad_width
+        config.set_globcfg(cfg)
+
+        gen = generators.Vhdl(rmap, str(tmp_path / 'bad_width.vhd'), interface='amm')
+        with pytest.raises(ValueError, match=r"data_width.*32"):
+            gen.validate()
+        with pytest.raises(ValueError, match=r"data_width.*32"):
+            gen.generate()
+
+    @pytest.mark.parametrize('bad_family', ['', '   ', 123, None])
+    def test_validate_rejects_invalid_device_family(self, bad_family, tmp_path):
+        """Vhdl raises ValueError for empty or non-string device_family."""
+        rmap = _make_mixed_interleaved_vhdl_rmap()
+        gen = generators.Vhdl(
+            rmap, str(tmp_path / 'bad_fam.vhd'), interface='amm', device_family=bad_family
+        )
+        with pytest.raises(ValueError, match=r"device_family"):
+            gen.validate()
+
+    def test_mixed_vhdl_structure_wrapper_ports_controller_and_device_family(self, tmp_path):
+        """Mixed CSR+RAM VHDL embeds wrapper, Port B signals, unified controller, and custom device_family."""
+        rmap = _make_mixed_interleaved_vhdl_rmap()
+        out_vhd = tmp_path / 'dsp_regs.vhd'
+        generators.Vhdl(
+            rmap, str(out_vhd), interface='amm', device_family='MAX 10'
+        ).generate()
+        text = out_vhd.read_text()
+
+        # Wrapper design unit scoped to altera_mf
+        assert text.count('library altera_mf;') == 1
+        assert text.count('use altera_mf.altera_mf_components.all;') == 1
+        assert 'entity dsp_regs_tdp_ram is' in text
+        assert 'DEVICE_FAMILY : string := "MAX 10"' in text
+        assert 'operation_mode                     => "BIDIR_DUAL_PORT"' in text
+        assert 'read_during_write_mode_mixed_ports => "DONT_CARE"' in text
+        assert 'power_up_uninitialized             => "FALSE"' in text
+        assert 'intended_device_family             => DEVICE_FAMILY' in text
+
+        # Main entity generic & Port B ports
+        assert 'entity dsp_regs is' in text
+        assert 'ram_sample_ram_addr  : in  std_logic_vector(9 downto 0);' in text
+        assert 'ram_sample_ram_wdata : in  std_logic_vector(31 downto 0);' in text
+        assert 'ram_sample_ram_rdata : out std_logic_vector(31 downto 0);' in text
+        assert 'ram_sample_ram_we    : in  std_logic;' in text
+        assert 'ram_config_ram_addr  : in  std_logic_vector(7 downto 0);' in text
+
+        # Wrapper instances & unified controller signals
+        assert 'u_ram_sample_ram : entity work.dsp_regs_tdp_ram' in text
+        assert 'u_ram_config_ram : entity work.dsp_regs_tdp_ram' in text
+        assert 'rd_busy_ff' in text
+        assert 'rd_is_ram_ff' in text
+        assert 'rd_ram_sel_ff' in text
+        assert 'ram_rvalid_ff' in text
+        assert 'rd_addr_ff' in text
+        assert 'csr_status_ren_ff <= csr_status_ren and (not rvalid);' in text
+        assert 'ren_int' not in text
+
+    def test_ram_only_vhdl_handles_empty_regs_and_addr_width_2(self, tmp_path):
+        """RAM-only VHDL guards empty CSR decoder and handles minimum address_width=2."""
+        cfg = config.default_globcfg()
+        cfg['address_width'] = 2
+        config.set_globcfg(cfg)
+
+        rmap = RegisterMap()
+        rmap.add_rams(Ram('ONE_WORD', 'Single 32-bit word', 0x0, 1))
+
+        out_vhd = tmp_path / 'one_word.vhd'
+        generators.Vhdl(rmap, str(out_vhd), interface='amm', read_filler=0xdeadbeef).generate()
+        text = out_vhd.read_text()
+
+        assert 'entity one_word_tdp_ram is' in text
+        assert 'ram_one_word_addr  : in  std_logic_vector(0 downto 0);' in text
+        assert 'if raddr =' not in text
+        assert '0xdeadbeef' in text
+
+
+class TestVhdlGhdlAnalysis:
+    """GHDL --std=08 and --std=93 analysis & elaboration tests for Corsair-generated VHDL."""
+
+    @pytest.mark.hdl
+    @pytest.mark.parametrize('std', ['08', '93'])
+    @pytest.mark.parametrize('interface', ['axil', 'amm'])
+    def test_ghdl_reg_only_without_altera_mf(self, tmp_path, std, interface):
+        """Register-only VHDL compiles and elaborates in GHDL without altera_mf."""
+        rmap = _make_reg_only_rmap()
+        entity = f'reg_only_{interface}'
+        out_vhd = tmp_path / f'{entity}.vhd'
+        generators.Vhdl(rmap, str(out_vhd), interface=interface).generate()
+
+        assert 'altera_mf' not in out_vhd.read_text()
+        _ghdl_analyze_and_elaborate(
+            out_vhd, entity, tmp_path / f'work_{std}_{interface}', std=std, altera_lib_dir=None
+        )
+
+    @pytest.mark.hdl
+    @pytest.mark.altera
+    @pytest.mark.parametrize('std', ['08', '93'])
+    @pytest.mark.parametrize(
+        'topology',
+        ['ram_only', 'ram_only_addr_w2', 'mixed_interleaved', 'adjacent_and_unaligned_base'],
+    )
+    def test_ghdl_ram_topologies(self, tmp_path, std, topology):
+        """All RAM topologies analyze and elaborate cleanly in GHDL (--std=08 and --std=93)."""
+        altera_mf = ensure_altera_mf(std=std)
+
+        if topology == 'ram_only':
+            rmap = _make_ram_only_rmap()
+        elif topology == 'ram_only_addr_w2':
+            cfg = config.default_globcfg()
+            cfg['address_width'] = 2
+            config.set_globcfg(cfg)
+            rmap = RegisterMap()
+            rmap.add_rams(Ram('ONE_WORD', 'Single word at addr_w=2', 0x0, 1))
+        elif topology == 'mixed_interleaved':
+            rmap = _make_mixed_interleaved_vhdl_rmap()
+        elif topology == 'adjacent_and_unaligned_base':
+            rmap = _make_adjacent_unaligned_rmap()
+        else:
+            raise AssertionError(f'Unknown topology {topology}')
+
+        entity = f'dut_{topology}'
+        out_vhd = tmp_path / f'{entity}.vhd'
+        generators.Vhdl(rmap, str(out_vhd), interface='amm', read_filler=0xbad0cafe).generate()
+
+        _ghdl_analyze_and_elaborate(
+            out_vhd,
+            entity,
+            tmp_path / f'work_{std}_{topology}',
+            std=std,
+            altera_lib_dir=altera_mf.lib_dir,
+        )
+
+    @pytest.mark.hdl
+    @pytest.mark.altera
+    @pytest.mark.parametrize('std', ['08', '93'])
+    @pytest.mark.parametrize('reset_mode', ['sync_pos', 'sync_neg', 'async_pos', 'async_neg'])
+    def test_ghdl_all_reset_modes(self, tmp_path, std, reset_mode):
+        """Mixed CSR+RAM VHDL analyzes and elaborates cleanly across all 4 reset modes."""
+        altera_mf = ensure_altera_mf(std=std)
+
+        cfg = config.default_globcfg()
+        cfg['register_reset'] = reset_mode
+        config.set_globcfg(cfg)
+
+        rmap = _make_mixed_interleaved_vhdl_rmap()
+        entity = f'dut_rst_{reset_mode}'
+        out_vhd = tmp_path / f'{entity}.vhd'
+        generators.Vhdl(rmap, str(out_vhd), interface='amm').generate()
+
+        _ghdl_analyze_and_elaborate(
+            out_vhd,
+            entity,
+            tmp_path / f'work_{std}_{reset_mode}',
+            std=std,
+            altera_lib_dir=altera_mf.lib_dir,
+        )

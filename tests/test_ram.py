@@ -640,7 +640,8 @@ class TestGeneratorRamSupport:
     def test_supported_generators_pass_validate(self, gen_cls, tmp_path):
         assert gen_cls.supports_rams is True
         rmap = self._make_mixed_rmap()
-        gen = gen_cls(rmap, path=str(tmp_path / 'out.tmp'))
+        kwargs = {'interface': 'amm'} if gen_cls is generators.Vhdl else {}
+        gen = gen_cls(rmap, path=str(tmp_path / 'out.tmp'), **kwargs)
         gen.validate()
 
 

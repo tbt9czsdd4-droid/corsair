@@ -291,20 +291,40 @@ class Vhdl(Generator, Jinja2):
     :type read_filler: int
     :param interface: Register map bus protocol. Use one of: `axil`, `apb`, `amm`, `lb`
     :type interface: str
+    :param device_family: Target Altera/Intel FPGA device family for RAM wrappers
+    :type device_family: str
     """
 
     supports_rams = True
 
-    def __init__(self, rmap=None, path='regs.vhd', read_filler=0, interface='axil', **args):
+    def __init__(self, rmap=None, path='regs.vhd', read_filler=0, interface='axil',
+                 device_family='Cyclone V', **args):
         super().__init__(rmap, **args)
         self.path = path
         self.read_filler = read_filler
         self.interface = interface
+        self.device_family = device_family
 
     def validate(self):
-        super().validate()
+        config.validate_globcfg(config.globcfg)
         assert self.interface in ['axil', 'apb', 'amm', 'lb'], \
             "Unknown '%s' interface!" % (self.interface)
+        if not isinstance(self.device_family, str) or not self.device_family.strip():
+            raise ValueError(
+                "For %s generator, 'device_family' must be a non-empty string!" % self._name()
+            )
+        if isinstance(self.rmap, RegisterMap) and self.rmap.has_rams:
+            if self.interface != 'amm':
+                raise ValueError(
+                    "For %s generator with RAM regions, 'interface' must be 'amm', but '%s' was provided." %
+                    (self._name(), self.interface)
+                )
+            if config.globcfg['data_width'] != 32:
+                raise ValueError(
+                    "For %s generator with RAM regions, global 'data_width' must be 32, but current is %d." %
+                    (self._name(), config.globcfg['data_width'])
+                )
+        super().validate()
 
     def generate(self):
         # validate parameters
@@ -317,6 +337,7 @@ class Vhdl(Generator, Jinja2):
         j2_vars['module_name'] = utils.get_file_name(self.path)
         j2_vars['read_filler'] = utils.str2int(self.read_filler)
         j2_vars['interface'] = self.interface
+        j2_vars['device_family'] = self.device_family
         j2_vars['config'] = config.globcfg
         # render
         self.render_to_file(j2_template, j2_vars, self.path)

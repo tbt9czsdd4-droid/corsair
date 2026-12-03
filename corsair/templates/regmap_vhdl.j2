@@ -101,6 +101,20 @@ end if;
 end process;
     {% endif %}
 {%- endmacro %}
+{% macro rst_active_expr() %}
+    {%- if 'pos' in config['register_reset'] -%}
+rst = '1'
+    {%- else -%}
+rst = '0'
+    {%- endif -%}
+{% endmacro %}
+{% macro rst_inactive_expr() %}
+    {%- if 'pos' in config['register_reset'] -%}
+rst = '0'
+    {%- else -%}
+rst = '1'
+    {%- endif -%}
+{% endmacro %}
 
 {#- signal: csr for rdata bus #}
 {% macro sig_csr_rdata(reg) %}
@@ -218,6 +232,10 @@ else
 
 {#- TEMPLATE #}
 -- Created with Corsair v{{ corsair_ver }}
+{% if rmap.has_rams %}
+{% include "ram_altera_vhdl.j2" %}
+
+{% endif %}
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -226,7 +244,12 @@ entity {{ module_name }} is
 generic(
     ADDR_W : integer := {{ config['address_width'] }};
     DATA_W : integer := {{ config['data_width'] }};
+{% if rmap.has_rams %}
+    STRB_W : integer := {{ config['data_width'] // 8 }};
+    DEVICE_FAMILY : string := "{{ device_family | replace('"', '""') }}"
+{% else %}
     STRB_W : integer := {{ config['data_width'] // 8 }}
+{% endif %}
 );
 port(
     clk    : in std_logic;
@@ -273,6 +296,16 @@ port(
     {% endfor %}
 
 {% endfor %}
+{% if rmap.has_rams %}
+{% for ram in rmap.rams %}
+    -- RAM: {{ ram.name }} (depth = {{ ram.depth }} words, {{ '0x%x' % ram.address }}..{{ '0x%x' % ram.end_address }})
+    ram_{{ ram.name.lower() }}_addr  : in  std_logic_vector({{ ram.addr_width - 1 }} downto 0);
+    ram_{{ ram.name.lower() }}_wdata : in  std_logic_vector(31 downto 0);
+    ram_{{ ram.name.lower() }}_rdata : out std_logic_vector(31 downto 0);
+    ram_{{ ram.name.lower() }}_we    : in  std_logic;
+
+{% endfor %}
+{% endif %}
 {% if interface == 'apb' %}
 {{ apb_ports() }}
 {% elif interface == 'axil' %}
@@ -300,6 +333,33 @@ architecture rtl of {{ module_name }} is
 {{ apb_signals(regmap_embed=True) }}
 {% elif interface == 'axil' %}
 {{ axil_signals(regmap_embed=True) }}
+{% elif interface == 'amm' and rmap.has_rams %}
+signal wready        : std_logic;
+signal waddr         : std_logic_vector(ADDR_W-1 downto 0);
+signal wdata         : std_logic_vector(DATA_W-1 downto 0);
+signal wen           : std_logic;
+signal wstrb         : std_logic_vector(STRB_W-1 downto 0);
+signal rdata         : std_logic_vector(DATA_W-1 downto 0);
+signal rvalid        : std_logic;
+signal raddr         : std_logic_vector(ADDR_W-1 downto 0);
+signal ren           : std_logic;
+
+-- Unified Avalon-MM RAM/CSR controller
+signal rd_busy_ff    : std_logic;
+signal rd_is_ram_ff  : std_logic;
+signal rd_ram_sel_ff : std_logic_vector({{ rmap.rams | length - 1 }} downto 0);
+signal ram_rvalid_ff : std_logic;
+signal rd_addr_ff    : std_logic_vector(ADDR_W-1 downto 0);
+signal ram_hits_vec  : std_logic_vector({{ rmap.rams | length - 1 }} downto 0);
+signal any_ram_hit   : std_logic;
+signal rd_accept     : std_logic;
+{% for ram in rmap.rams %}
+signal ram_{{ ram.name.lower() }}_hit     : std_logic;
+signal ram_{{ ram.name.lower() }}_a_addr  : std_logic_vector({{ ram.addr_width - 1 }} downto 0);
+signal ram_{{ ram.name.lower() }}_a_we    : std_logic;
+signal ram_{{ ram.name.lower() }}_a_rdata : std_logic_vector(31 downto 0);
+{% endfor %}
+
 {% elif interface == 'amm' %}
 {{ amm_signals(regmap_embed=True) }}
 {% endif %}
@@ -346,6 +406,141 @@ begin
 {{ apb_core() }}
 {% elif interface == 'axil' %}
 {{ axil_core() }}
+{% elif interface == 'amm' and rmap.has_rams %}
+--------------------------------------------------------------------------------
+-- RAM address decoders and Port A/B wrapper instances
+--------------------------------------------------------------------------------
+{% for ram in rmap.rams %}
+-- RAM: [{{ '0x%x' % ram.address }}..{{ '0x%x' % ram.end_address }}] - {{ ram.name }} - {{ ram.description }}
+{% if config['address_width'] == 2 %}
+ram_{{ ram.name.lower() }}_hit <= '1' when (address(1 downto 0) = "00") else '0';
+ram_{{ ram.name.lower() }}_a_addr <= (others => '0');
+{% elif ram.depth == 1 %}
+ram_{{ ram.name.lower() }}_hit <= '1' when (
+    address(1 downto 0) = "00" and
+    unsigned(address(ADDR_W - 1 downto 2)) = to_unsigned({{ ram.address // 4 }}, ADDR_W - 2)
+) else '0';
+ram_{{ ram.name.lower() }}_a_addr <= (others => '0');
+{% elif ram.address == 0 %}
+ram_{{ ram.name.lower() }}_hit <= '1' when (
+    address(1 downto 0) = "00" and
+    unsigned(address(ADDR_W - 1 downto 2)) <= to_unsigned({{ ram.last_word_address // 4 }}, ADDR_W - 2)
+) else '0';
+ram_{{ ram.name.lower() }}_a_addr <= std_logic_vector(resize(
+    unsigned(address(ADDR_W - 1 downto 2)),
+    {{ ram.addr_width }}
+)) when (ram_{{ ram.name.lower() }}_hit = '1') else (others => '0');
+{% else %}
+ram_{{ ram.name.lower() }}_hit <= '1' when (
+    address(1 downto 0) = "00" and
+    unsigned(address(ADDR_W - 1 downto 2)) >= to_unsigned({{ ram.address // 4 }}, ADDR_W - 2) and
+    unsigned(address(ADDR_W - 1 downto 2)) <= to_unsigned({{ ram.last_word_address // 4 }}, ADDR_W - 2)
+) else '0';
+ram_{{ ram.name.lower() }}_a_addr <= std_logic_vector(resize(
+    unsigned(address(ADDR_W - 1 downto 2)) - to_unsigned({{ ram.address // 4 }}, ADDR_W - 2),
+    {{ ram.addr_width }}
+)) when (ram_{{ ram.name.lower() }}_hit = '1') else (others => '0');
+{% endif %}
+ram_{{ ram.name.lower() }}_a_we <= '1' when (write = '1' and rd_busy_ff = '0' and {{ rst_inactive_expr() }} and ram_{{ ram.name.lower() }}_hit = '1') else '0';
+ram_hits_vec({{ loop.index0 }}) <= ram_{{ ram.name.lower() }}_hit;
+
+u_ram_{{ ram.name.lower() }} : entity work.{{ module_name }}_tdp_ram
+    generic map (
+        ADDR_W        => {{ ram.addr_width }},
+        DEPTH         => {{ ram.depth }},
+        DEVICE_FAMILY => DEVICE_FAMILY
+    )
+    port map (
+        clk       => clk,
+        a_addr    => ram_{{ ram.name.lower() }}_a_addr,
+        a_wdata   => writedata,
+        a_byteena => byteenable,
+        a_we      => ram_{{ ram.name.lower() }}_a_we,
+        a_rdata   => ram_{{ ram.name.lower() }}_a_rdata,
+        b_addr    => ram_{{ ram.name.lower() }}_addr,
+        b_wdata   => ram_{{ ram.name.lower() }}_wdata,
+        b_we      => ram_{{ ram.name.lower() }}_we,
+        b_rdata   => ram_{{ ram.name.lower() }}_rdata
+    );
+
+{% endfor %}
+--------------------------------------------------------------------------------
+-- Unified Avalon-MM RAM/CSR controller
+--------------------------------------------------------------------------------
+any_ram_hit <= {% for ram in rmap.rams %}ram_{{ ram.name.lower() }}_hit{% if not loop.last %} or {% endif %}{% endfor %};
+rd_accept   <= '1' when (read = '1' and rd_busy_ff = '0' and {{ rst_inactive_expr() }}) else '0';
+
+wen   <= '1' when (write = '1' and rd_busy_ff = '0' and {{ rst_inactive_expr() }} and any_ram_hit = '0') else '0';
+waddr <= address;
+wdata <= writedata;
+wstrb <= byteenable;
+
+waitrequest <= '1' when (rd_busy_ff = '1' or {{ rst_active_expr() }} or (write = '1' and any_ram_hit = '0' and wready = '0')) else '0';
+
+ren   <= '1' when ((rd_accept = '1' and any_ram_hit = '0') or (rd_busy_ff = '1' and rd_is_ram_ff = '0')) else '0';
+raddr <= address when (rd_accept = '1') else rd_addr_ff;
+
+{% set rst_type = config['register_reset'] %}
+{% if rst_type == 'sync_pos' %}
+process (clk) begin
+if rising_edge(clk) then
+if (rst = '1') then
+{% elif rst_type == 'sync_neg' %}
+process (clk) begin
+if rising_edge(clk) then
+if (rst = '0') then
+{% elif rst_type == 'async_pos' %}
+process (clk, rst) begin
+if (rst = '1') then
+{% elif rst_type == 'async_neg' %}
+process (clk, rst) begin
+if (rst = '0') then
+{% endif %}
+    rd_busy_ff    <= '0';
+    rd_is_ram_ff  <= '0';
+    rd_ram_sel_ff <= (others => '0');
+    ram_rvalid_ff <= '0';
+    rd_addr_ff    <= (others => '0');
+{% if 'async' in rst_type %}
+elsif rising_edge(clk) then
+{% else %}
+else
+{% endif %}
+    if (rd_busy_ff = '0') then
+        if (read = '1') then
+            rd_busy_ff    <= '1';
+            rd_is_ram_ff  <= any_ram_hit;
+            rd_ram_sel_ff <= ram_hits_vec;
+            ram_rvalid_ff <= any_ram_hit;
+            rd_addr_ff    <= address;
+        end if;
+    else
+        if (rd_is_ram_ff = '1') then
+            ram_rvalid_ff <= '0';
+            rd_busy_ff    <= '0';
+            rd_is_ram_ff  <= '0';
+        elsif (rvalid = '1') then
+            rd_busy_ff    <= '0';
+        end if;
+    end if;
+{{ process_end() }}
+
+readdatavalid <= '0' when ({{ rst_active_expr() }}) else
+                 ram_rvalid_ff when (rd_is_ram_ff = '1') else
+                 rvalid;
+
+process (rd_is_ram_ff, rd_ram_sel_ff, rdata{% for ram in rmap.rams %}, ram_{{ ram.name.lower() }}_a_rdata{% endfor %})
+begin
+    readdata <= rdata;
+    if (rd_is_ram_ff = '1') then
+{% for ram in rmap.rams %}
+        {% if loop.first %}if{% else %}elsif{% endif %} (rd_ram_sel_ff({{ loop.index0 }}) = '1') then
+            readdata <= ram_{{ ram.name.lower() }}_a_rdata;
+{% endfor %}
+        end if;
+    end if;
+end process;
+
 {% elif interface == 'amm' %}
 {{ amm_core() }}
 {% endif %}
@@ -373,7 +568,11 @@ begin
     {% if 'r' in reg.access %}
 {{ sig_csr_ren(reg) }} <= ren when (raddr = {{ literal(reg.address, "ADDR_W", width_is_param=1) }}) else '0'; {{ literal_comment(reg.address) }}
 {{ process_begin(sig=sig_csr_ren_ff(reg))}}
+{% if rmap.has_rams %}
+        {{ sig_csr_ren_ff(reg) }} <= {{ sig_csr_ren(reg) }} and (not rvalid);
+{% else %}
         {{ sig_csr_ren_ff(reg) }} <= {{ sig_csr_ren(reg) }};
+{% endif %}
 {{ process_end() }}
     {% endif %}
     {% for bf in reg %}
@@ -529,6 +728,7 @@ wready <= '1';
 --------------------------------------------------------------------------------
 {{ process_begin(sig='rdata_ff', width=config['data_width'], init=read_filler)}}
     if (ren = '1') then
+{% if rmap.regs %}
 {% set loop_ns = namespace(first_reg = True) %}
 {% for reg in rmap %}
     {% if loop_ns.first_reg %}
@@ -543,6 +743,9 @@ wready <= '1';
         else 
             rdata_ff <= {{ literal(read_filler, config['data_width']) }}; {{ literal_comment(read_filler) }}
         end if;
+{% else %}
+        rdata_ff <= {{ literal(read_filler, config['data_width']) }}; {{ literal_comment(read_filler) }}
+{% endif %}
     else
         rdata_ff <= {{ literal(read_filler, config['data_width']) }}; {{ literal_comment(read_filler) }}
     end if;
