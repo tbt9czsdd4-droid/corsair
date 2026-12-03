@@ -611,6 +611,15 @@ class Python(Generator, Jinja2):
         super().__init__(rmap, **args)
         self.path = path
 
+    def validate(self):
+        config.validate_globcfg(config.globcfg)
+        if isinstance(self.rmap, RegisterMap) and self.rmap.has_rams and config.globcfg['data_width'] != 32:
+            raise ValueError(
+                "For %s generator with RAM regions, global 'data_width' must be 32, but current is %d." %
+                (self._name(), config.globcfg['data_width'])
+            )
+        super().validate()
+
     def generate(self):
         # validate parameters
         self.validate()

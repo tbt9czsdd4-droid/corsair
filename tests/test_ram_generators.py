@@ -3,6 +3,7 @@
 
 """Generator tests for RAM-enabled register maps (Markdown, Python, VHDL)."""
 
+import importlib.util
 import re
 from pathlib import Path
 import pytest
@@ -335,3 +336,468 @@ class TestWavedromGuard:
         generators.Wavedrom().draw_regs(img_dir, rmap)
         assert img_dir.is_dir()
         assert sorted(p.name for p in img_dir.iterdir()) == ['ctrl.svg', 'status.svg']
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: Python generator & _RamRegion runtime execution
+# ---------------------------------------------------------------------------
+
+def _import_generated_py(py_path, module_name):
+    """Dynamically load a generated Python register-map module from disk."""
+    spec = importlib.util.spec_from_file_location(module_name, str(py_path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _MockBus:
+    """In-memory mock bus backend recording all read/write transactions."""
+
+    def __init__(self, initial=None):
+        self.mem = dict(initial or {})
+        self.log = []
+
+    def read(self, addr):
+        val = self.mem.get(addr, 0)
+        self.log.append(('r', addr, val))
+        return val
+
+    def write(self, addr, val):
+        self.mem[addr] = val
+        self.log.append(('w', addr, val))
+
+
+class TestPythonRam:
+    """Tests for generators.Python with register-only, mixed, and RAM-only maps."""
+
+    def test_register_only_byte_for_byte_matches_baseline_example(self, tmp_path):
+        """Register-only Python output must be byte-for-byte identical to baseline."""
+        cfg, _ = config.read_csrconfig(str(REPO_ROOT / 'examples' / 'regmap_yaml' / 'csrconfig'))
+        config.set_globcfg(cfg)
+
+        rmap = RegisterMap()
+        rmap.read_file(str(REPO_ROOT / 'examples' / 'regmap_yaml' / 'regs.yaml'))
+
+        out_py = tmp_path / 'regs.py'
+        generators.Python(rmap, str(out_py)).generate()
+
+        expected_bytes = (REPO_ROOT / 'examples' / 'regmap_yaml' / 'sw' / 'regs.py').read_bytes()
+        assert out_py.read_bytes() == expected_bytes
+        assert 'class _RamRegion' not in out_py.read_text()
+
+        # Smoke-check dynamic import of baseline output
+        mod = _import_generated_py(out_py, 'gen_reg_only_baseline')
+        bus = _MockBus({0x0040: 0xcafe1234})
+        dut = mod.RegMap(bus)
+        assert dut.id == 0xcafe1234
+        dut.ctrl_bf.baud = 0x2
+        assert bus.mem[0x0010] == 0x2
+
+    @pytest.mark.parametrize('bad_width', [8, 16, 64])
+    def test_validate_requires_data_width_32_for_rams(self, bad_width, tmp_path):
+        """Python.validate() and generate() raise ValueError if has_rams and data_width != 32."""
+        rmap = _make_mixed_rmap()
+        cfg = config.default_globcfg()
+        cfg['data_width'] = bad_width
+        config.set_globcfg(cfg)
+
+        gen = generators.Python(rmap, str(tmp_path / 'bad_width.py'))
+        with pytest.raises(ValueError, match=r"data_width.*32"):
+            gen.validate()
+        with pytest.raises(ValueError, match=r"data_width.*32"):
+            gen.generate()
+
+    def test_register_only_allows_non_32_data_width(self, tmp_path):
+        """Register-only Python generation still supports non-32-bit data_width."""
+        cfg = config.default_globcfg()
+        cfg['data_width'] = 64
+        config.set_globcfg(cfg)
+
+        rmap = RegisterMap()
+        rmap.add_registers(
+            Register('WIDE_REG', '64-bit register', 0x0).add_bitfields(
+                BitField('DATA', 'Data', reset=0, width=64, lsb=0, access='rw', hardware='o')
+            )
+        )
+        out_py = tmp_path / 'wide.py'
+        generators.Python(rmap, str(out_py)).generate()
+        mod = _import_generated_py(out_py, 'gen_wide_reg_only')
+        assert mod.RegMap.WIDE_REG_ADDR == 0x0000
+
+    def test_mixed_interleaved_constants_properties_and_coexistence(self, tmp_path):
+        """Mixed CSR+RAM map emits single _RamRegion, constants, cached properties, and working CSRs."""
+        rmap = _make_mixed_rmap()
+        out_py = tmp_path / 'mixed_regs.py'
+        generators.Python(rmap, str(out_py)).generate()
+        source = out_py.read_text()
+
+        # Reusable _RamRegion emitted exactly once even with multiple RAMs
+        assert source.count('class _RamRegion:') == 1
+
+        mod = _import_generated_py(out_py, 'gen_mixed_regs')
+        RegMap = mod.RegMap
+
+        # Constants on RegMap class
+        assert RegMap.CTRL_ADDR == 0x0000
+        assert RegMap.STATUS_ADDR == 0x2000
+        assert RegMap.SAMPLE_RAM_ADDR == 0x1000
+        assert RegMap.SAMPLE_RAM_DEPTH == 1024
+        assert RegMap.SAMPLE_RAM_SIZE == 4096
+        assert RegMap.SAMPLE_RAM_END_ADDR == 0x1fff
+        assert RegMap.CONFIG_RAM_ADDR == 0x3000
+        assert RegMap.CONFIG_RAM_DEPTH == 256
+        assert RegMap.CONFIG_RAM_SIZE == 1024
+        assert RegMap.CONFIG_RAM_END_ADDR == 0x33ff
+
+        bus1 = _MockBus({RegMap.STATUS_ADDR: 0x1})
+        bus2 = _MockBus()
+        dut1 = RegMap(bus1)
+        dut2 = RegMap(bus2)
+
+        # Cached property per RegMap instance, distinct across instances, read-only
+        assert dut1.sample_ram is dut1.sample_ram
+        assert dut1.config_ram is dut1.config_ram
+        assert dut1.sample_ram is not dut2.sample_ram
+        assert dut1.sample_ram is not dut1.config_ram
+        with pytest.raises(AttributeError):
+            dut1.sample_ram = None
+
+        # Metadata properties and __len__/__repr__
+        sram = dut1.sample_ram
+        assert sram.name == 'SAMPLE_RAM'
+        assert sram.base_addr == 0x1000
+        assert sram.depth == 1024
+        assert sram.word_bytes == 4
+        assert sram.size == 4096
+        assert sram.end_addr == 0x1fff
+        assert len(sram) == 1024
+        assert 'SAMPLE_RAM' in repr(sram)
+
+        cram = dut1.config_ram
+        assert cram.name == 'CONFIG_RAM'
+        assert cram.base_addr == 0x3000
+        assert cram.depth == 256
+        assert cram.word_bytes == 4
+        assert cram.size == 1024
+        assert cram.end_addr == 0x33ff
+        assert len(cram) == 256
+
+        # CSR and RAM coexistence on the same bus
+        dut1.ctrl_bf.enable = 1
+        dut1.ctrl_bf.mode = 2
+        assert dut1.ctrl == 0x21
+        assert dut1.ctrl_bf.enable == 1
+        assert dut1.ctrl_bf.mode == 2
+        assert dut1.status_bf.ready == 1
+
+        dut1.sample_ram.write(0, 0x11223344)
+        dut1.config_ram.write(0, 0x55667788)
+        assert dut1.sample_ram.read(0) == 0x11223344
+        assert dut1.config_ram.read(0) == 0x55667788
+        assert dut1.ctrl == 0x21
+
+        # Rebinding _if redirects subsequent RAM accesses
+        bus3 = _MockBus({0x1000: 0xaabbccdd})
+        dut1._if = bus3
+        assert dut1.sample_ram.read(0) == 0xaabbccdd
+
+    def test_read_write_address_calculation_and_masking(self, tmp_path):
+        """Verify base + 4*idx byte addressing and unsigned 32-bit read masking."""
+        rmap = RegisterMap()
+        rmap.add_rams([
+            Ram('TINY_RAM', 'Single-word RAM', 0x0000, 1),
+            Ram('ODD_RAM', 'Unaligned base non-pow2 RAM', 0x0004, 300),
+        ])
+        out_py = tmp_path / 'addr_calc.py'
+        generators.Python(rmap, str(out_py)).generate()
+        mod = _import_generated_py(out_py, 'gen_addr_calc')
+
+        bus = _MockBus()
+        dut = mod.RegMap(bus)
+
+        # depth=1 RAM
+        dut.tiny_ram.write(0, 0xffffffff)
+        assert bus.log[-1] == ('w', 0x0000, 0xffffffff)
+        assert dut.tiny_ram.read(0) == 0xffffffff
+        assert bus.log[-1] == ('r', 0x0000, 0xffffffff)
+
+        # Non-size-aligned base + first/mid/last word of depth=300 RAM
+        test_points = [
+            (0, 0x0004, 0x00000000),
+            (1, 0x0008, 0x12345678),
+            (150, 0x0004 + 4 * 150, 0xdeadbeef),
+            (299, 0x0004 + 4 * 299, 0xffffffff),
+        ]
+        for idx, expected_addr, val in test_points:
+            dut.odd_ram.write(idx, val)
+            assert bus.log[-1] == ('w', expected_addr, val)
+            assert dut.odd_ram.read(idx) == val
+            assert bus.log[-1] == ('r', expected_addr, val)
+
+        # Unsigned 32-bit read masking if backend returns signed or >32-bit values
+        bus.mem[0x0004] = -1
+        assert dut.odd_ram.read(0) == 0xffffffff
+        bus.mem[0x0008] = 0x3_dead_beef
+        assert dut.odd_ram.read(1) == 0xdeadbeef
+        assert dut.odd_ram[0:2] == [0xffffffff, 0xdeadbeef]
+        assert dut.odd_ram.read_block(0, 2) == [0xffffffff, 0xdeadbeef]
+
+    def test_read_block_and_write_block(self, tmp_path):
+        """Verify block read/write address sequence, empty blocks, iterables, and atomic validation."""
+        rmap = RegisterMap()
+        rmap.add_rams(Ram('BUF', 'Block test buffer', 0x0200, 8))
+        out_py = tmp_path / 'block_ops.py'
+        generators.Python(rmap, str(out_py)).generate()
+        mod = _import_generated_py(out_py, 'gen_block_ops')
+
+        bus = _MockBus()
+        dut = mod.RegMap(bus)
+        ram = dut.buf
+
+        # Empty block operations issue zero bus transactions
+        assert ram.read_block(0, 0) == []
+        assert ram.read_block(8, 0) == []
+        ram.write_block(0, [])
+        ram.write_block(8, ())
+        assert bus.log == []
+
+        # Write with list, tuple, and generator
+        ram.write_block(0, [0x10, 0x20, 0x30])
+        assert bus.log == [
+            ('w', 0x0200, 0x10),
+            ('w', 0x0204, 0x20),
+            ('w', 0x0208, 0x30),
+        ]
+        bus.log.clear()
+
+        ram.write_block(3, (0x40, 0x50))
+        ram.write_block(5, (0x60 + i * 0x10 for i in range(3)))
+        assert ram.read_block(0, 8) == [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80]
+        assert ram.read_block(2, 4) == [0x30, 0x40, 0x50, 0x60]
+
+        # Atomic validation: invalid element aborts before ANY write occurs
+        bus.log.clear()
+        with pytest.raises(ValueError):
+            ram.write_block(0, [0xaa, 0xbb, 0x1_0000_0000])
+        with pytest.raises(ValueError):
+            ram.write_block(0, [0xaa, -1])
+        with pytest.raises(TypeError):
+            ram.write_block(0, [0xaa, True])
+        assert bus.log == []
+        assert ram.read_block(0, 3) == [0x10, 0x20, 0x30]
+
+    def test_indexing_and_slicing(self, tmp_path):
+        """Verify __getitem__ and __setitem__ for ints, forward/stepped/reverse slices, and depth=1."""
+        rmap = RegisterMap()
+        rmap.add_rams([
+            Ram('ONE', 'Single word', 0x0000, 1),
+            Ram('BUF', '8-word buffer', 0x0100, 8),
+        ])
+        out_py = tmp_path / 'slice_ops.py'
+        generators.Python(rmap, str(out_py)).generate()
+        mod = _import_generated_py(out_py, 'gen_slice_ops')
+
+        bus = _MockBus()
+        dut = mod.RegMap(bus)
+        ram = dut.buf
+
+        # Integer indexing
+        for i in range(8):
+            ram[i] = 0xa000 + i
+        assert [ram[i] for i in range(8)] == [0xa000 + i for i in range(8)]
+        assert bus.mem[0x0100 + 4 * 5] == 0xa005
+
+        # Forward, open-ended, stepped, empty, and reverse slice reads
+        assert ram[:] == [0xa000 + i for i in range(8)]
+        assert ram[2:6] == [0xa002, 0xa003, 0xa004, 0xa005]
+        assert ram[:3] == [0xa000, 0xa001, 0xa002]
+        assert ram[5:] == [0xa005, 0xa006, 0xa007]
+        assert ram[0:8:2] == [0xa000, 0xa002, 0xa004, 0xa006]
+        assert ram[4:4] == []
+        assert ram[6:2] == []
+        assert ram[8:8] == []
+        assert ram[::-1] == [0xa007 - i for i in range(8)]
+        assert ram[5:1:-1] == [0xa005, 0xa004, 0xa003, 0xa002]
+        assert ram[3::-1] == [0xa003, 0xa002, 0xa001, 0xa000]
+
+        # Slice writes (contiguous, stepped, reverse, empty, generator)
+        ram[1:4] = [0x11, 0x22, 0x33]
+        assert ram[0:5] == [0xa000, 0x11, 0x22, 0x33, 0xa004]
+
+        ram[0:8:2] = (1, 2, 3, 4)
+        assert ram[:] == [1, 0x11, 2, 0x33, 3, 0xa005, 4, 0xa007]
+
+        ram[5:1:-1] = [50, 40, 30, 20]
+        assert ram[2:6] == [20, 30, 40, 50]
+
+        ram[0:3] = (0xf0 + i for i in range(3))
+        assert ram[0:3] == [0xf0, 0xf1, 0xf2]
+
+        bus.log.clear()
+        ram[4:4] = []
+        assert bus.log == []
+
+        # Atomic slice write validation: bad element prevents any writes
+        bus.log.clear()
+        with pytest.raises(ValueError):
+            ram[0:3] = [0x1, 0x2, -5]
+        assert bus.log == []
+        assert ram[0:3] == [0xf0, 0xf1, 0xf2]
+
+        # depth=1 indexing and slicing
+        one = dut.one
+        one[0] = 0x12345678
+        assert one[0] == 0x12345678
+        assert one[:] == [0x12345678]
+        assert one[0:1] == [0x12345678]
+        assert one[::-1] == [0x12345678]
+        one[:] = [0x87654321]
+        assert one.read(0) == 0x87654321
+
+    def test_strict_bounds_type_and_value_errors(self, tmp_path):
+        """Verify strict IndexError, TypeError, and ValueError enforcement with zero side effects."""
+        rmap = RegisterMap()
+        rmap.add_rams(Ram('MEM', 'Error-checking buffer', 0x0400, 4))
+        out_py = tmp_path / 'err_ops.py'
+        generators.Python(rmap, str(out_py)).generate()
+        mod = _import_generated_py(out_py, 'gen_err_ops')
+
+        bus = _MockBus()
+        dut = mod.RegMap(bus)
+        ram = dut.mem
+
+        # --- IndexError: out-of-bounds single, block, and slice accesses ---
+        for bad_idx in (-1, -100, 4, 5, 1000):
+            with pytest.raises(IndexError):
+                ram.read(bad_idx)
+            with pytest.raises(IndexError):
+                ram.write(bad_idx, 0)
+            with pytest.raises(IndexError):
+                _ = ram[bad_idx]
+            with pytest.raises(IndexError):
+                ram[bad_idx] = 0
+
+        for start, count in ((-1, 1), (-1, 0), (4, 1), (5, 0), (3, 2), (0, 5)):
+            with pytest.raises(IndexError):
+                ram.read_block(start, count)
+            with pytest.raises(IndexError):
+                ram.write_block(start, [0] * count)
+
+        for bad_slice in (
+            slice(-1, 2),
+            slice(0, -1),
+            slice(0, 5),
+            slice(5, None),
+            slice(4, 0, -1),
+            slice(2, -1, -1),
+        ):
+            with pytest.raises(IndexError):
+                _ = ram[bad_slice]
+            with pytest.raises(IndexError):
+                ram[bad_slice] = []
+
+        # --- TypeError: bool and non-int indices/counts/values/iterables ---
+        for bad_idx in (True, False, 1.5, '0', None):
+            with pytest.raises(TypeError):
+                ram.read(bad_idx)
+            with pytest.raises(TypeError):
+                ram.write(bad_idx, 0)
+            with pytest.raises(TypeError):
+                _ = ram[bad_idx]
+            with pytest.raises(TypeError):
+                ram[bad_idx] = 0
+            with pytest.raises(TypeError):
+                ram.read_block(bad_idx, 1)
+            with pytest.raises(TypeError):
+                ram.read_block(0, bad_idx)
+            with pytest.raises(TypeError):
+                ram.write_block(bad_idx, [0])
+
+        for bad_slice in (slice(True, 2), slice(0, False), slice(0, 2, True), slice(0, '2')):
+            with pytest.raises(TypeError):
+                _ = ram[bad_slice]
+            with pytest.raises(TypeError):
+                ram[bad_slice] = [0]
+
+        for bad_val in (True, False, 1.5, '1', None, [0]):
+            with pytest.raises(TypeError):
+                ram.write(0, bad_val)
+            with pytest.raises(TypeError):
+                ram[0] = bad_val
+            with pytest.raises(TypeError):
+                ram.write_block(0, [bad_val])
+            with pytest.raises(TypeError):
+                ram[0:1] = [bad_val]
+
+        for bad_iter in (123, None, 'ab', b'ab', bytearray(b'ab')):
+            with pytest.raises(TypeError):
+                ram.write_block(0, bad_iter)
+            with pytest.raises(TypeError):
+                ram[0:2] = bad_iter
+
+        # --- ValueError: unsigned 32-bit range, negative count, step=0, slice length mismatch ---
+        for bad_val in (-1, -0x80000000, 0x1_0000_0000, 1 << 64):
+            with pytest.raises(ValueError):
+                ram.write(0, bad_val)
+            with pytest.raises(ValueError):
+                ram[0] = bad_val
+            with pytest.raises(ValueError):
+                ram.write_block(0, [bad_val])
+            with pytest.raises(ValueError):
+                ram[0:1] = [bad_val]
+
+        with pytest.raises(ValueError):
+            ram.read_block(0, -1)
+        with pytest.raises(ValueError):
+            _ = ram[0:2:0]
+        with pytest.raises(ValueError):
+            ram[0:2:0] = []
+        with pytest.raises(ValueError):
+            ram[0:3] = [1, 2]
+        with pytest.raises(ValueError):
+            ram[0:2] = [1, 2, 3]
+
+        # None of the error cases above should have issued a single bus transaction
+        assert bus.log == []
+
+    def test_ram_only_yaml_to_python_end_to_end(self, tmp_path):
+        """RAM-only YAML (with special docstring chars and 32-bit addresses) generates importable Python."""
+        cfg = config.default_globcfg()
+        cfg['address_width'] = 32
+        config.set_globcfg(cfg)
+
+        yaml_path = tmp_path / 'ram_only.yaml'
+        yaml_path.write_text(
+            "regmap:\n"
+            "  - name: SCRATCH_RAM\n"
+            "    type: ram\n"
+            "    description: 'Scratch \"buffer\" \\\\ line1\\nline2'\n"
+            "    address: 0x00000000\n"
+            "    depth: 1\n"
+            "  - name: DATA_RAM\n"
+            "    type: ram\n"
+            "    description: Shared data memory\n"
+            "    address: 0x00000004\n"
+            "    depth: 300\n"
+        )
+        rmap = RegisterMap()
+        rmap.read_file(str(yaml_path))
+
+        out_py = tmp_path / 'ram_only.py'
+        generators.Python(rmap, str(out_py)).generate()
+        source = out_py.read_text()
+        assert 'class _Reg' not in source
+        assert source.count('class _RamRegion:') == 1
+        assert 'SCRATCH_RAM_ADDR = 0x00000000' in source
+        assert 'DATA_RAM_ADDR = 0x00000004' in source
+        assert 'DATA_RAM_END_ADDR = 0x000004b3' in source
+
+        mod = _import_generated_py(out_py, 'gen_ram_only_yaml')
+        bus = _MockBus()
+        dut = mod.RegMap(bus)
+        dut.scratch_ram[0] = 0xfeedface
+        dut.data_ram[299] = 0x01020304
+        assert dut.scratch_ram[0] == 0xfeedface
+        assert dut.data_ram[299] == 0x01020304
+        assert bus.mem == {0x00000000: 0xfeedface, 0x000004b0: 0x01020304}
