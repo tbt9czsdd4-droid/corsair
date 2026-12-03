@@ -1,0 +1,71 @@
+regmap:
+  # --- Registers BEFORE the RAM ---
+  - name: CTRL
+    description: Control register
+    address: 0x0000
+    bitfields:
+      - name: START
+        description: Pulse 1 to start processing DATA_RAM
+        reset: 0
+        width: 1
+        lsb: 0
+        access: wosc
+        hardware: o
+      - name: OFFSET
+        description: Constant offset added to each DATA_RAM word
+        reset: 0
+        width: 8
+        lsb: 8
+        access: rw
+        hardware: o
+
+  - name: LEN
+    description: Transfer length register
+    address: 0x0004
+    bitfields:
+      - name: COUNT
+        description: Number of 32-bit words to process (1..64)
+        reset: 0
+        width: 7
+        lsb: 0
+        access: rw
+        hardware: o
+
+  # --- True Dual-Port RAM in the middle ---
+  - name: DATA_RAM
+    type: ram
+    description: Shared 64-word (256-byte) data buffer
+    address: 0x0100
+    depth: 64
+
+  # --- Registers AFTER the RAM ---
+  - name: STATUS
+    description: Processing status register
+    address: 0x0200
+    bitfields:
+      - name: BUSY
+        description: Processing FSM is busy
+        reset: 0
+        width: 1
+        lsb: 0
+        access: ro
+        hardware: i
+      - name: DONE
+        description: Processing finished (cleared on next START)
+        reset: 0
+        width: 1
+        lsb: 1
+        access: ro
+        hardware: i
+
+  - name: CHECKSUM
+    description: 32-bit sum of processed words
+    address: 0x0204
+    bitfields:
+      - name: SUM
+        description: Accumulated 32-bit checksum
+        reset: 0
+        width: 32
+        lsb: 0
+        access: ro
+        hardware: i

@@ -1,0 +1,69 @@
+regmap:
+  # Only the first entry needs an explicit address when address_increment = data_width
+  - name: CTRL
+    description: Control register
+    address: 0x0000
+    bitfields:
+      - name: START
+        description: Pulse 1 to start processing DATA_RAM
+        reset: 0
+        width: 1
+        lsb: 0
+        access: wosc
+        hardware: o
+      - name: OFFSET
+        description: Constant offset added to each DATA_RAM word
+        reset: 0
+        width: 8
+        lsb: 8
+        access: rw
+        hardware: o
+
+  # Implied address -> 0x0004
+  - name: LEN
+    description: Transfer length register
+    bitfields:
+      - name: COUNT
+        description: Number of 32-bit words to process (1..64)
+        reset: 0
+        width: 7
+        lsb: 0
+        access: rw
+        hardware: o
+
+  # Implied address -> 0x0008..0x0107 (64 x 4B = 256B, tightly packed)
+  - name: DATA_RAM
+    type: ram
+    description: Shared 64-word (256-byte) data buffer
+    depth: 64
+
+  # Implied address -> 0x0108 (immediately after DATA_RAM)
+  - name: STATUS
+    description: Processing status register
+    bitfields:
+      - name: BUSY
+        description: Processing FSM is busy
+        reset: 0
+        width: 1
+        lsb: 0
+        access: ro
+        hardware: i
+      - name: DONE
+        description: Processing finished (cleared on next START)
+        reset: 0
+        width: 1
+        lsb: 1
+        access: ro
+        hardware: i
+
+  # Implied address -> 0x010c
+  - name: CHECKSUM
+    description: 32-bit sum of processed words
+    bitfields:
+      - name: SUM
+        description: Accumulated 32-bit checksum
+        reset: 0
+        width: 32
+        lsb: 0
+        access: ro
+        hardware: i
