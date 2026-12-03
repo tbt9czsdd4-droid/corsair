@@ -29,12 +29,16 @@ class Register():
 
     def __eq__(self, other):
         if self.__class__ != other.__class__:
+            if getattr(other, 'entry_type', None) == 'ram':
+                return False
             raise TypeError("Failed to compare '%s' with '%s'!" % (repr(self), repr(other)))
         else:
             return self.as_dict() == other.as_dict()
 
     def __ne__(self, other):
         if self.__class__ != other.__class__:
+            if getattr(other, 'entry_type', None) == 'ram':
+                return True
             raise TypeError("Failed to compare '%s' with '%s'!" % (repr(self), repr(other)))
         else:
             return not self.__eq__(other)
@@ -180,6 +184,16 @@ class Register():
             return accesses[0][:2]
         else:
             return 'rw'
+
+    @property
+    def entry_type(self):
+        """Type of address-map entry."""
+        return 'register'
+
+    @property
+    def size(self):
+        """Size of the register in bytes."""
+        return config.globcfg['data_width'] // 8
 
     def validate(self):
         """Validate parameters of the register."""

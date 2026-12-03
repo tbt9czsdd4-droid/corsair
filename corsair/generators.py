@@ -23,6 +23,8 @@ class Generator():
     :type rmap: :class:`corsair.RegisterMap`
     """
 
+    supports_rams = False
+
     def __init__(self, rmap, **args):
         self.rmap = rmap
         self.etc = args
@@ -42,6 +44,8 @@ class Generator():
         assert isinstance(self.rmap, RegisterMap), \
             "Register map has to be '%s', but '%s' was provided for '%s' generator!" % (
                 repr(RegisterMap()), repr(self.rmap), self._name())
+        if self.rmap.has_rams and not self.supports_rams:
+            raise ValueError("Generator '%s' does not support RAM regions." % self._name())
         self.rmap.validate()
 
     def make_target(self, name):
@@ -131,13 +135,15 @@ class Json(Generator):
     :type path: str
     """
 
+    supports_rams = True
+
     def __init__(self, rmap=None, path='regs.json', **args):
         super().__init__(rmap, **args)
         self.path = path
 
     def generate(self):
-        # validate register map
-        self.rmap.validate()
+        # validate parameters
+        self.validate()
         # prepare data
         data = {'regmap': list(self.rmap.as_dict().values())}
         # dump
@@ -154,6 +160,8 @@ class Yaml(Generator):
     :param path: Path to the output file
     :type path: str
     """
+
+    supports_rams = True
 
     def __init__(self, rmap=None, path='regs.yaml', **args):
         super().__init__(rmap, **args)
@@ -282,6 +290,8 @@ class Vhdl(Generator, Jinja2):
     :param interface: Register map bus protocol. Use one of: `axil`, `apb`, `amm`, `lb`
     :type interface: str
     """
+
+    supports_rams = True
 
     def __init__(self, rmap=None, path='regs.vhd', read_filler=0, interface='axil', **args):
         super().__init__(rmap, **args)
@@ -503,6 +513,8 @@ class Markdown(Generator, Jinja2, Wavedrom):
     :type print_conventions: bool
     """
 
+    supports_rams = True
+
     def __init__(self, rmap=None, path='regs.md', title='Register map',
                  print_images=True, image_dir="regs_img", print_conventions=True, **args):
         super().__init__(rmap, **args)
@@ -590,6 +602,8 @@ class Python(Generator, Jinja2):
     :param path: Path to the output file
     :type path: str
     """
+
+    supports_rams = True
 
     def __init__(self, rmap=None, path='regs.py', **args):
         super().__init__(rmap, **args)

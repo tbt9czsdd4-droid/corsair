@@ -17,5 +17,6 @@ from . import config
 from .enum import EnumValue
 from .bitfield import BitField
 from .reg import Register
+from .ram import Ram
 from .regmap import RegisterMap
 from . import generators
