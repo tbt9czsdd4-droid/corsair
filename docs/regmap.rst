@@ -135,6 +135,50 @@ Parameter       Description
 ``value``       Enum value
 =============== ==================
 
+RAM region
+==========
+
+In addition to conventional registers, YAML and JSON register maps can define memory-mapped 32-bit true dual-port RAM regions (Altera ``altsyncram`` on Avalon-MM) by setting ``type: ram`` on an entry:
+
+================== ===================================================================
+Parameter          Description
+================== ===================================================================
+``type``           Must be ``ram`` (entries omitting ``type`` or using ``register`` are CSRs)
+``name``           RAM region name (unique legal VHDL/Python identifier)
+``description``    Optional RAM region description
+``address``        4-byte-aligned base byte offset (or omitted when auto-increment is enabled)
+``depth``          Number of 32-bit words (any positive integer ``>= 1``)
+================== ===================================================================
+
+Each RAM region occupies ``depth * 4`` bytes at byte offsets ``address .. address + depth * 4 - 1`` (word ``i`` maps to ``address + 4 * i``). RAM entries cannot declare ``bitfields`` and always have a fixed 32-bit word width.
+
+Supported generators for maps containing RAM regions are ``Yaml``, ``Json``, ``Vhdl`` (with ``interface = amm`` and ``data_width = 32``), ``Python``, and ``Markdown``. Other generators raise ``ValueError`` when RAM regions are present.
+
+Example YAML with interleaved registers and RAM regions:
+
+.. code-block:: yaml
+
+    regmap:
+      - name: CTRL
+        description: Control register
+        address: 0x0000
+        bitfields:
+          - name: ENABLE
+            description: Enable processing
+            reset: 0
+            width: 1
+            lsb: 0
+            access: rw
+            hardware: o
+
+      - name: SAMPLE_RAM
+        type: ram
+        description: Shared sample memory
+        address: 0x1000
+        depth: 1024
+
+See ``examples/regmap_ram_yaml`` for a complete working example generating Avalon-MM VHDL, Python, and Markdown outputs.
+
 Input formats
 =============
 

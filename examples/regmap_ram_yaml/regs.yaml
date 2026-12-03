@@ -1,0 +1,36 @@
+regmap:
+  - name: CTRL
+    description: Control register
+    address: 0x0000
+    bitfields:
+      - name: ENABLE
+        description: Enable processing
+        reset: 0
+        width: 1
+        lsb: 0
+        access: rw
+        hardware: o
+
+  - name: SAMPLE_RAM
+    type: ram
+    description: Shared sample memory
+    address: 0x1000
+    depth: 1024
+
+  - name: STATUS
+    description: Status register
+    address: 0x2000
+    bitfields:
+      - name: READY
+        description: Processing ready
+        reset: 0
+        width: 1
+        lsb: 0
+        access: ro
+        hardware: i
+
+  - name: CONFIG_RAM
+    type: ram
+    description: Shared configuration memory
+    address: 0x3000
+    depth: 256

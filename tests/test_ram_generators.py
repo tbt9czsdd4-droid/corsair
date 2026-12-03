@@ -8,6 +8,7 @@ import re
 import subprocess
 from pathlib import Path
 import pytest
+import yaml
 from corsair import BitField, EnumValue, Ram, Register, RegisterMap, config, generators, utils
 from scripts.compile_altera_libs import ensure_altera_mf, find_ghdl
 
@@ -1120,6 +1121,371 @@ class TestVhdlGhdlAnalysis:
             out_vhd,
             entity,
             tmp_path / f'work_{std}_{reset_mode}',
+            std=std,
+            altera_lib_dir=altera_mf.lib_dir,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Phase 9: Cross-format consistency (YAML == VHDL == Python == Markdown)
+# ---------------------------------------------------------------------------
+
+def _parse_yaml_entries(yaml_path):
+    """Parse registers and RAMs directly from a Corsair YAML file."""
+    data = yaml.safe_load(Path(yaml_path).read_text())
+    assert isinstance(data, dict) and 'regmap' in data
+    regs = {}
+    rams = {}
+    for entry in data['regmap']:
+        name = entry['name']
+        addr = utils.str2int(entry['address'])
+        entry_type = entry.get('type', 'register')
+        if entry_type == 'ram':
+            depth = utils.str2int(entry['depth'])
+            size = depth * 4
+            rams[name.upper()] = {
+                'name': name,
+                'address': addr,
+                'depth': depth,
+                'size': size,
+                'last_word_address': addr + (depth - 1) * 4,
+                'end_address': addr + size - 1,
+                'addr_width': max(1, (depth - 1).bit_length()),
+            }
+        else:
+            regs[name.upper()] = {
+                'name': name,
+                'address': addr,
+                'size': 4,
+                'end_address': addr + 3,
+            }
+    return regs, rams
+
+
+def _parse_vhdl_entries(vhd_path):
+    """Parse register addresses and RAM address ranges, depths, and widths from generated VHDL."""
+    text = Path(vhd_path).read_text()
+
+    # Register read address decoder: if/elsif raddr = std_logic_vector(to_unsigned(<byte_addr>, ADDR_W)) then
+    #     rdata_ff <= csr_<name>_rdata;
+    regs = {}
+    for m in re.finditer(
+        r'(?:if|elsif)\s+raddr\s*=\s*std_logic_vector\(to_unsigned\((\d+),\s*ADDR_W\)\)\s+then[^\n]*\n'
+        r'\s*rdata_ff\s*<=\s*csr_([a-z0-9_]+)_rdata;',
+        text,
+    ):
+        byte_addr = int(m.group(1))
+        name_upper = m.group(2).upper()
+        regs[name_upper] = {
+            'address': byte_addr,
+            'size': 4,
+            'end_address': byte_addr + 3,
+        }
+
+    # Port B widths: ram_<name>_addr : in std_logic_vector(<hi> downto 0);
+    port_widths = {}
+    for m in re.finditer(
+        r'ram_([a-z0-9_]+)_addr\s*:\s*in\s+std_logic_vector\((\d+)\s+downto\s+0\);',
+        text,
+    ):
+        port_widths[m.group(1).upper()] = int(m.group(2)) + 1
+
+    # RAM hit decoders (general range, base=0 upper-bounded, depth=1 exact match, or ADDR_W=2)
+    hit_ranges = {}
+    for m in re.finditer(
+        r'ram_([a-z0-9_]+)_hit\s*<=\s*\'1\'\s+when\s*\((.*?)\)\s*else\s*\'0\';',
+        text,
+        flags=re.DOTALL,
+    ):
+        name_upper = m.group(1).upper()
+        cond = m.group(2)
+        ge_m = re.search(r'>=\s*to_unsigned\((\d+),\s*ADDR_W\s*-\s*2\)', cond)
+        le_m = re.search(r'<=\s*to_unsigned\((\d+),\s*ADDR_W\s*-\s*2\)', cond)
+        eq_m = re.search(r'(?<![<>])=\s*to_unsigned\((\d+),\s*ADDR_W\s*-\s*2\)', cond)
+        if ge_m and le_m:
+            base_word, last_word = int(ge_m.group(1)), int(le_m.group(1))
+        elif eq_m:
+            base_word = last_word = int(eq_m.group(1))
+        elif le_m:
+            base_word, last_word = 0, int(le_m.group(1))
+        else:
+            base_word = last_word = 0
+        hit_ranges[name_upper] = (base_word * 4, last_word * 4)
+
+    # Wrapper instances: u_ram_<name> : entity work.<mod>_tdp_ram generic map (ADDR_W => ..., DEPTH => ...)
+    rams = {}
+    for m in re.finditer(
+        r'u_ram_([a-z0-9_]+)\s*:\s*entity\s+work\.[a-z0-9_]+_tdp_ram\s*'
+        r'generic\s+map\s*\(\s*'
+        r'ADDR_W\s*=>\s*(\d+),\s*'
+        r'DEPTH\s*=>\s*(\d+),',
+        text,
+    ):
+        name_upper = m.group(1).upper()
+        addr_w = int(m.group(2))
+        depth = int(m.group(3))
+        assert name_upper in hit_ranges, f"Missing hit decoder for RAM {name_upper}"
+        assert name_upper in port_widths, f"Missing Port B addr port for RAM {name_upper}"
+        assert port_widths[name_upper] == addr_w
+        base_addr, last_word_addr = hit_ranges[name_upper]
+        size = depth * 4
+        assert last_word_addr == base_addr + (depth - 1) * 4
+        rams[name_upper] = {
+            'address': base_addr,
+            'depth': depth,
+            'size': size,
+            'last_word_address': last_word_addr,
+            'end_address': base_addr + size - 1,
+            'addr_width': addr_w,
+        }
+
+    return regs, rams
+
+
+def _parse_python_entries(py_path, mod_name):
+    """Import generated Python regmap module and extract register/RAM constants and metadata."""
+    mod = _import_generated_py(py_path, mod_name)
+    RegMap = mod.RegMap
+    dut = RegMap(_MockBus())
+
+    regs = {}
+    rams = {}
+    for attr in dir(RegMap):
+        if attr.endswith('_ADDR') and not attr.endswith('_END_ADDR'):
+            prefix = attr[:-5]
+            if hasattr(RegMap, f'{prefix}_DEPTH'):
+                addr = getattr(RegMap, f'{prefix}_ADDR')
+                depth = getattr(RegMap, f'{prefix}_DEPTH')
+                size = getattr(RegMap, f'{prefix}_SIZE')
+                end_addr = getattr(RegMap, f'{prefix}_END_ADDR')
+                region = getattr(dut, prefix.lower())
+                assert region.base_addr == addr
+                assert region.depth == depth
+                assert len(region) == depth
+                assert region.size == size
+                assert region.end_addr == end_addr
+                rams[prefix] = {
+                    'address': addr,
+                    'depth': depth,
+                    'size': size,
+                    'last_word_address': addr + (depth - 1) * 4,
+                    'end_address': end_addr,
+                    'addr_width': max(1, (depth - 1).bit_length()),
+                }
+            else:
+                addr = getattr(RegMap, attr)
+                assert hasattr(dut, prefix.lower())
+                regs[prefix] = {
+                    'address': addr,
+                    'size': 4,
+                    'end_address': addr + 3,
+                }
+    return regs, rams
+
+
+def _parse_markdown_entries(md_path):
+    """Parse unified summary table and per-entry detail sections from generated Markdown."""
+    md_text = Path(md_path).read_text()
+    summary = _extract_section(md_text, 'Register map summary')
+
+    regs = {}
+    rams = {}
+    row_re = re.compile(
+        r'^\|\s*(0x[0-9a-fA-F]+)\.\.(0x[0-9a-fA-F]+)\s*\|\s*\[([^\]]+)\]\(#([^)]+)\)\s*\|\s*(Register|RAM)\s*\|\s*([^|]+?)\s*\|'
+    )
+    for line in summary.splitlines():
+        m = row_re.match(line.strip())
+        if not m:
+            continue
+        start_addr = int(m.group(1), 16)
+        end_addr = int(m.group(2), 16)
+        name = m.group(3).strip()
+        kind = m.group(5).strip()
+        size_col = m.group(6).strip()
+        sec = _extract_section(md_text, name)
+
+        if kind == 'RAM':
+            size_m = re.match(r'^(\d+)\s+B\s+\((\d+)\s+x\s+32b\)$', size_col)
+            assert size_m, f"Unexpected RAM size column: {size_col!r}"
+            summary_size = int(size_m.group(1))
+            summary_depth = int(size_m.group(2))
+
+            base_m = re.search(r'\|\s*Base address offset\s*\|\s*`(0x[0-9a-fA-F]+)`\s*\|', sec)
+            last_m = re.search(r'\|\s*Last word address offset\s*\|\s*`(0x[0-9a-fA-F]+)`\s*\|', sec)
+            range_m = re.search(
+                r'\|\s*Byte address range\s*\|\s*`(0x[0-9a-fA-F]+)\.\.(0x[0-9a-fA-F]+)`\s*\|', sec
+            )
+            depth_m = re.search(r'\|\s*Depth\s*\|\s*(\d+)\s+words?\s*\|', sec)
+            total_m = re.search(r'\|\s*Total size\s*\|\s*(\d+)\s+bytes\s*\|', sec)
+            port_m = re.search(
+                rf'\|\s*`ram_{re.escape(name.lower())}_addr`\s*\|\s*in\s*\|\s*(\d+)\s+\(`\[\d+:0\]`\)\s*\|',
+                sec,
+            )
+            assert all([base_m, last_m, range_m, depth_m, total_m, port_m]), (
+                f"Incomplete RAM Markdown section for {name}"
+            )
+            base_addr = int(base_m.group(1), 16)
+            last_word_addr = int(last_m.group(1), 16)
+            range_start = int(range_m.group(1), 16)
+            range_end = int(range_m.group(2), 16)
+            depth = int(depth_m.group(1))
+            total_size = int(total_m.group(1))
+            addr_w = int(port_m.group(1))
+
+            assert base_addr == start_addr == range_start
+            assert end_addr == range_end
+            assert depth == summary_depth
+            assert total_size == summary_size == depth * 4
+            rams[name.upper()] = {
+                'address': base_addr,
+                'depth': depth,
+                'size': total_size,
+                'last_word_address': last_word_addr,
+                'end_address': end_addr,
+                'addr_width': addr_w,
+            }
+        else:
+            size_m = re.match(r'^(\d+)\s+B$', size_col)
+            assert size_m, f"Unexpected Register size column: {size_col!r}"
+            reg_size = int(size_m.group(1))
+            off_m = re.search(r'^Address offset:\s*(0x[0-9a-fA-F]+)$', sec, flags=re.MULTILINE)
+            assert off_m, f"Missing Address offset in register section {name}"
+            addr_off = int(off_m.group(1), 16)
+            assert addr_off == start_addr
+            regs[name.upper()] = {
+                'address': addr_off,
+                'size': reg_size,
+                'end_address': end_addr,
+            }
+    return regs, rams
+
+
+def _assert_cross_format_equal(yaml_path, vhd_path, py_path, md_path, mod_name):
+    """Assert YAML, VHDL, Python, and Markdown agree on every register and RAM."""
+    y_regs, y_rams = _parse_yaml_entries(yaml_path)
+    v_regs, v_rams = _parse_vhdl_entries(vhd_path)
+    p_regs, p_rams = _parse_python_entries(py_path, mod_name)
+    m_regs, m_rams = _parse_markdown_entries(md_path)
+
+    y_regs_cmp = {k: {fk: fv for fk, fv in v.items() if fk != 'name'} for k, v in y_regs.items()}
+    y_rams_cmp = {k: {fk: fv for fk, fv in v.items() if fk != 'name'} for k, v in y_rams.items()}
+
+    assert y_regs_cmp == v_regs == p_regs == m_regs
+    assert y_rams_cmp == v_rams == p_rams == m_rams
+
+
+class TestCrossFormatConsistency:
+    """Verify YAML == VHDL == Python == Markdown consistency for mixed CSR+RAM maps."""
+
+    def test_example_regmap_ram_yaml_fresh_and_cross_format_consistent(self, tmp_path):
+        """Checked-in examples/regmap_ram_yaml outputs match fresh generation and agree across formats."""
+        example_dir = REPO_ROOT / 'examples' / 'regmap_ram_yaml'
+        yaml_path = example_dir / 'regs.yaml'
+        cfg, targets = config.read_csrconfig(str(example_dir / 'csrconfig'))
+        config.set_globcfg(cfg)
+
+        rmap = RegisterMap()
+        rmap.read_file(str(yaml_path))
+
+        # Verify checked-in example artifacts match freshly generated outputs
+        for tname, tparams in targets.items():
+            gen_cls = getattr(generators, tparams['generator'])
+            rel_path = Path(tparams['path'])
+            out_path = tmp_path / rel_path
+            gen_args = {k: v for k, v in tparams.items() if k not in ('generator', 'path')}
+            gen_cls(rmap, str(out_path), **gen_args).generate()
+            assert out_path.read_bytes() == (example_dir / rel_path).read_bytes(), (
+                f"Checked-in example file {rel_path} is out of date with generator output"
+            )
+
+        # Verify WaveDrom SVGs exist only for registers, not RAMs
+        expected_svgs = sorted(f'{reg.name.lower()}.svg' for reg in rmap.regs)
+        assert sorted(p.name for p in (example_dir / 'doc' / 'md_img').iterdir()) == expected_svgs
+
+        # Verify YAML == VHDL == Python == Markdown on the checked-in example
+        _assert_cross_format_equal(
+            yaml_path=yaml_path,
+            vhd_path=example_dir / 'hw' / 'regs.vhd',
+            py_path=example_dir / 'sw' / 'regs.py',
+            md_path=example_dir / 'doc' / 'regs.md',
+            mod_name='gen_example_regmap_ram_yaml',
+        )
+
+    def test_synthetic_non_pow2_and_depth1_cross_format_consistent(self, tmp_path):
+        """Non-power-of-two, depth=1, and unaligned-base RAMs agree across YAML, VHDL, Python, and Markdown."""
+        cfg = config.default_globcfg()
+        cfg['base_address'] = 0x40000000
+        cfg['address_width'] = 16
+        config.set_globcfg(cfg)
+
+        yaml_path = tmp_path / 'tricky.yaml'
+        yaml_path.write_text(
+            "regmap:\n"
+            "  - name: CTRL\n"
+            "    description: Leading control register\n"
+            "    address: 0x0000\n"
+            "    bitfields:\n"
+            "      - name: EN\n"
+            "        description: Enable\n"
+            "        reset: 0\n"
+            "        width: 1\n"
+            "        lsb: 0\n"
+            "        access: rw\n"
+            "        hardware: o\n"
+            "  - name: ODD_RAM\n"
+            "    type: ram\n"
+            "    description: 300-word unaligned-base RAM\n"
+            "    address: 0x0004\n"
+            "    depth: 300\n"
+            "  - name: TINY_RAM\n"
+            "    type: ram\n"
+            "    description: Single-word adjacent RAM\n"
+            "    address: 0x04b4\n"
+            "    depth: 1\n"
+            "  - name: STATUS\n"
+            "    description: Trailing status register\n"
+            "    address: 0x04b8\n"
+            "    bitfields:\n"
+            "      - name: OK\n"
+            "        description: Ready flag\n"
+            "        reset: 1\n"
+            "        width: 1\n"
+            "        lsb: 0\n"
+            "        access: ro\n"
+            "        hardware: i\n"
+        )
+
+        rmap = RegisterMap()
+        rmap.read_file(str(yaml_path))
+
+        vhd_path = tmp_path / 'tricky_regs.vhd'
+        py_path = tmp_path / 'tricky_regs.py'
+        md_path = tmp_path / 'tricky_regs.md'
+
+        generators.Vhdl(rmap, str(vhd_path), interface='amm', device_family='Cyclone V').generate()
+        generators.Python(rmap, str(py_path)).generate()
+        generators.Markdown(rmap, str(md_path), print_images=False).generate()
+
+        assert 'Base address: 0x40000000' in md_path.read_text()
+        _assert_cross_format_equal(
+            yaml_path=yaml_path,
+            vhd_path=vhd_path,
+            py_path=py_path,
+            md_path=md_path,
+            mod_name='gen_tricky_cross_format',
+        )
+
+    @pytest.mark.hdl
+    @pytest.mark.altera
+    @pytest.mark.parametrize('std', ['08', '93'])
+    def test_example_regmap_ram_yaml_vhdl_analyzes_in_ghdl(self, tmp_path, std):
+        """Checked-in examples/regmap_ram_yaml/hw/regs.vhd compiles and elaborates in GHDL."""
+        altera_mf = ensure_altera_mf(std=std)
+        vhd_path = REPO_ROOT / 'examples' / 'regmap_ram_yaml' / 'hw' / 'regs.vhd'
+        _ghdl_analyze_and_elaborate(
+            vhd_path,
+            'regs',
+            tmp_path / f'work_example_{std}',
             std=std,
             altera_lib_dir=altera_mf.lib_dir,
         )

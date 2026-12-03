@@ -22,6 +22,12 @@ Register
    :members:
    :undoc-members:
 
+Ram
+===
+.. autoclass:: corsair.Ram
+   :members:
+   :undoc-members:
+
 RegisterMap
 ===========
 .. autoclass:: corsair.RegisterMap
